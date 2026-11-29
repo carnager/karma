@@ -142,3 +142,7 @@ scripts that generate usernames; use one fixed account.
    network), UPnP/NAT-PMP
 7. Chat, rooms, browse, wishlists
 8. Native client on `karma-client`
+
+## License
+
+GPL-3.0-or-later; see [LICENSE](LICENSE).
