@@ -9,6 +9,7 @@ pub mod session;
 
 pub use client::{
     Client, ClientConfig, ClientEvent, DownloadId, DownloadRequest, DownloadState, DownloadUpdate,
+    RequestError,
 };
 pub use codec::{MessageCodec, RawMessage};
 pub use peer::{PeerConnection, PeerEnvelope};

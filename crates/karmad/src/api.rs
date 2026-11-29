@@ -10,8 +10,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use karma_api::{
-    ApiError, Connection, Download, DownloadState, Event, File, NewDownloads, NewSearch, Search,
-    SearchResult, SearchResults, Status,
+    ApiError, Connection, Download, DownloadState, Event, File, Folder, NewDownloads, NewSearch,
+    Removed, Search, SearchResult, SearchResults, Shares, Status, UserInfo,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -39,8 +39,17 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
         .route("/connect", post(connect))
         .route("/searches", get(list_searches).post(start_search))
         .route("/searches/{id}", get(search_results).delete(remove_search))
-        .route("/downloads", get(list_downloads).post(add_downloads))
+        .route(
+            "/downloads",
+            get(list_downloads)
+                .post(add_downloads)
+                .delete(clear_downloads),
+        )
         .route("/downloads/{id}", axum::routing::delete(remove_download))
+        .route("/downloads/{id}/retry", post(retry_download))
+        .route("/users/{username}/info", get(user_info))
+        .route("/users/{username}/picture", get(user_picture))
+        .route("/users/{username}/shares", get(user_shares))
         .route("/events", get(events))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
     let api = Router::new()
@@ -69,6 +78,11 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
         list_downloads,
         add_downloads,
         remove_download,
+        clear_downloads,
+        retry_download,
+        user_info,
+        user_picture,
+        user_shares,
         events
     ),
     components(schemas(
@@ -83,6 +97,10 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
         Download,
         DownloadState,
         Event,
+        UserInfo,
+        Shares,
+        Folder,
+        Removed,
         ApiError
     )),
     modifiers(&BearerAuth),
@@ -143,6 +161,9 @@ impl IntoResponse for DaemonError {
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Peer(_) => StatusCode::BAD_GATEWAY,
+            Self::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
+            Self::Conflict(_) => StatusCode::CONFLICT,
         };
         error(status, self.to_string())
     }
@@ -257,6 +278,140 @@ async fn remove_download(
 ) -> Result<StatusCode, DaemonError> {
     state.daemon.remove_download(id)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+struct ClearQuery {
+    /// `finished` (completed, failed and cancelled), `completed`, `failed`
+    /// or `cancelled`.
+    state: Option<String>,
+}
+
+/// Forget finished downloads in bulk. `state` is required so a bare DELETE
+/// can't wipe the list.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/downloads",
+    params(ClearQuery),
+    responses((status = 200, body = Removed), (status = 400, body = ApiError))
+)]
+async fn clear_downloads(
+    State(state): State<AppState>,
+    Query(query): Query<ClearQuery>,
+) -> Result<Json<Removed>, DaemonError> {
+    let Some(which) = query.state else {
+        return Err(DaemonError::BadRequest(
+            "pass ?state=finished (or completed, failed, cancelled)".into(),
+        ));
+    };
+    let ids = state.daemon.clear_downloads(&which)?;
+    Ok(Json(Removed { ids }))
+}
+
+/// Start a failed or cancelled download again. A partial file resumes.
+#[utoipa::path(
+    post,
+    path = "/api/v1/downloads/{id}/retry",
+    params(("id" = u64, Path)),
+    responses(
+        (status = 200, body = Download),
+        (status = 404, body = ApiError),
+        (status = 409, description = "not failed or cancelled", body = ApiError)
+    )
+)]
+async fn retry_download(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+) -> Result<Json<Download>, DaemonError> {
+    state.daemon.retry_download(id).map(Json)
+}
+
+/// Ask a user about themselves.
+#[utoipa::path(
+    get,
+    path = "/api/v1/users/{username}/info",
+    params(("username" = String, Path)),
+    responses(
+        (status = 200, body = UserInfo),
+        (status = 502, description = "user offline or unreachable", body = ApiError),
+        (status = 503, description = "not connected", body = ApiError),
+        (status = 504, description = "no answer in time", body = ApiError)
+    )
+)]
+async fn user_info(
+    State(state): State<AppState>,
+    Path(username): Path<String>,
+) -> Result<Json<UserInfo>, DaemonError> {
+    state.daemon.user_info(&username).await.map(Json)
+}
+
+/// A user's picture, as the image they set.
+#[utoipa::path(
+    get,
+    path = "/api/v1/users/{username}/picture",
+    params(("username" = String, Path)),
+    responses(
+        (status = 200, description = "the image", content_type = "image/*"),
+        (status = 404, description = "no picture", body = ApiError),
+        (status = 502, body = ApiError)
+    )
+)]
+async fn user_picture(
+    State(state): State<AppState>,
+    Path(username): Path<String>,
+) -> Result<Response, DaemonError> {
+    let picture = state
+        .daemon
+        .user_picture(&username)
+        .await?
+        .ok_or(DaemonError::NotFound("picture"))?;
+    let content_type = image_type(&picture);
+    Ok(([(header::CONTENT_TYPE, content_type)], picture).into_response())
+}
+
+/// The image format from its first bytes; clients don't say.
+fn image_type(data: &[u8]) -> &'static str {
+    match data {
+        [0x89, b'P', b'N', b'G', ..] => "image/png",
+        [0xFF, 0xD8, 0xFF, ..] => "image/jpeg",
+        [b'G', b'I', b'F', b'8', ..] => "image/gif",
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => "image/webp",
+        [b'B', b'M', ..] => "image/bmp",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Browse a user's shares. Large collections take a while to arrive.
+#[utoipa::path(
+    get,
+    path = "/api/v1/users/{username}/shares",
+    params(("username" = String, Path)),
+    responses(
+        (status = 200, body = Shares),
+        (status = 502, description = "user offline or unreachable", body = ApiError),
+        (status = 503, description = "not connected", body = ApiError),
+        (status = 504, description = "no answer in time", body = ApiError)
+    )
+)]
+async fn user_shares(
+    State(state): State<AppState>,
+    Path(username): Path<String>,
+) -> Result<Json<Shares>, DaemonError> {
+    state.daemon.shares(&username).await.map(Json)
 }
 
 /// WebSocket of `Event`s as JSON text messages, starting with the current

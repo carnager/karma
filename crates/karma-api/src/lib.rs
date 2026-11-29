@@ -161,6 +161,41 @@ impl DownloadState {
     }
 }
 
+/// What a user tells about themselves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct UserInfo {
+    pub username: String,
+    pub description: String,
+    /// Whether `/users/{username}/picture` has an image.
+    pub has_picture: bool,
+    pub upload_slots: u32,
+    /// Uploads waiting in the user's queue.
+    pub queue_length: u32,
+    /// Whether an upload slot is free right now.
+    pub slot_free: bool,
+}
+
+/// A user's complete share listing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Shares {
+    pub username: String,
+    pub folders: Vec<Folder>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Folder {
+    /// Remote folder path, backslash-separated.
+    pub path: String,
+    /// Files with their full remote path, ready to download.
+    pub files: Vec<File>,
+}
+
+/// Downloads removed by a bulk delete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Removed {
+    pub ids: Vec<u64>,
+}
+
 /// Something that happened, pushed over the WebSocket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]

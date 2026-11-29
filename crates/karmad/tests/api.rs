@@ -342,3 +342,214 @@ async fn works_offline_and_restores_the_queue_on_connect() {
     let payload = server.expect(code::WATCH_USER).await;
     assert_eq!(Reader::new(&payload).string().unwrap(), "alice");
 }
+
+async fn wait_download_state(router: &Router, id: u64, state: &str) {
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let (_, list) = authed(router, "GET", "/api/v1/downloads", None).await;
+            let found = list
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["id"] == id && d["state"]["state"] == state);
+            if found {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("download {id} never got {state}"));
+}
+
+#[tokio::test]
+async fn clear_and_retry_downloads() {
+    let mut h = connected().await;
+    let (_, added) = authed(
+        &h.router,
+        "POST",
+        "/api/v1/downloads",
+        Some(json!({"username": "alice", "files": ["a.flac"]})),
+    )
+    .await;
+    let id = added[0]["id"].as_u64().unwrap();
+    h.server.expect(code::WATCH_USER).await;
+    h.server.send_watch_user("alice", None);
+    wait_download_state(&h.router, id, "failed").await;
+
+    // An active download can't be retried.
+    let (_, other) = authed(
+        &h.router,
+        "POST",
+        "/api/v1/downloads",
+        Some(json!({"username": "bob", "files": ["b.flac"]})),
+    )
+    .await;
+    let other = other[0]["id"].as_u64().unwrap();
+    let payload = h.server.expect(code::WATCH_USER).await;
+    assert_eq!(Reader::new(&payload).string().unwrap(), "bob");
+    let (status, _) = authed(
+        &h.router,
+        "POST",
+        &format!("/api/v1/downloads/{other}/retry"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = authed(&h.router, "POST", "/api/v1/downloads/999/retry", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Retrying hands it to the client again, which watches alice again.
+    let (status, retried) = authed(
+        &h.router,
+        "POST",
+        &format!("/api/v1/downloads/{id}/retry"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(retried["state"]["state"], "waiting");
+    let payload = h.server.expect(code::WATCH_USER).await;
+    assert_eq!(Reader::new(&payload).string().unwrap(), "alice");
+    h.server.send_watch_user("alice", None);
+    wait_download_state(&h.router, id, "failed").await;
+
+    // Bulk removal needs an explicit state.
+    let (status, _) = authed(&h.router, "DELETE", "/api/v1/downloads", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, removed) =
+        authed(&h.router, "DELETE", "/api/v1/downloads?state=failed", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(removed, json!({"ids": [id]}));
+    let (_, list) = authed(&h.router, "GET", "/api/v1/downloads", None).await;
+    assert_eq!(list.as_array().unwrap().len(), 1, "bob's download stays");
+}
+
+/// Lets alice's listener take the daemon's peer connection.
+async fn accept_alice(
+    server: &mut FakeServer,
+    alice: &tokio::net::TcpListener,
+) -> karma_core::PeerConnection {
+    server.expect(code::GET_PEER_ADDRESS).await;
+    server.send_peer_address("alice", alice.local_addr().unwrap());
+    let (mut sock, _) = tokio::time::timeout(TIMEOUT, alice.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    karma_core::peer::read_init(&mut sock).await.unwrap();
+    karma_core::PeerConnection::new("tester", sock)
+}
+
+#[tokio::test]
+async fn browses_a_user() {
+    let mut h = connected().await;
+    let alice = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let router = h.router.clone();
+    let request =
+        tokio::spawn(
+            async move { authed(&router, "GET", "/api/v1/users/alice/shares", None).await },
+        );
+
+    let mut conn = accept_alice(&mut h.server, &alice).await;
+    assert_eq!(
+        conn.recv().await.unwrap().unwrap(),
+        PeerMessage::SharedFileListRequest
+    );
+    let list = karma_proto::peer::SharedFileList {
+        folders: vec![karma_proto::peer::SharedFolder {
+            path: "Music\\Album".into(),
+            files: vec![FileEntry {
+                name: "01.flac".into(),
+                size: 1234,
+                attributes: FileAttributes {
+                    bit_depth: Some(24),
+                    ..FileAttributes::default()
+                },
+            }],
+        }],
+        private_folders: vec![],
+    };
+    conn.send(&PeerMessage::SharedFileListResponse(list))
+        .await
+        .unwrap();
+
+    let (status, shares) = request.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(shares["username"], "alice");
+    assert_eq!(shares["folders"][0]["path"], "Music\\Album");
+    assert_eq!(
+        shares["folders"][0]["files"][0]["path"],
+        "Music\\Album\\01.flac"
+    );
+    assert_eq!(shares["folders"][0]["files"][0]["bit_depth"], 24);
+}
+
+#[tokio::test]
+async fn user_info_and_picture() {
+    let mut h = connected().await;
+    let alice = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3];
+    let info = karma_proto::peer::UserInfo {
+        description: "hello".into(),
+        picture: Some(png.clone()),
+        upload_slots: 3,
+        queue_length: 2,
+        slot_free: false,
+        upload_permission: Some(1),
+    };
+
+    let router = h.router.clone();
+    let request =
+        tokio::spawn(async move { authed(&router, "GET", "/api/v1/users/alice/info", None).await });
+    let mut conn = accept_alice(&mut h.server, &alice).await;
+    assert_eq!(
+        conn.recv().await.unwrap().unwrap(),
+        PeerMessage::UserInfoRequest
+    );
+    conn.send(&PeerMessage::UserInfoResponse(info.clone()))
+        .await
+        .unwrap();
+    let (status, body) = request.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({"username": "alice", "description": "hello", "has_picture": true,
+               "upload_slots": 3, "queue_length": 2, "slot_free": false})
+    );
+
+    // The picture is a second request over the same connection.
+    let router = h.router.clone();
+    let request = tokio::spawn(async move {
+        let request = Request::get("/api/v1/users/alice/picture")
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        router.oneshot(request).await.unwrap()
+    });
+    assert_eq!(
+        conn.recv().await.unwrap().unwrap(),
+        PeerMessage::UserInfoRequest
+    );
+    conn.send(&PeerMessage::UserInfoResponse(info))
+        .await
+        .unwrap();
+    let response = request.await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "image/png");
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(bytes.to_vec(), png);
+}
+
+#[tokio::test]
+async fn offline_user_is_a_bad_gateway() {
+    let mut h = connected().await;
+    let router = h.router.clone();
+    let request =
+        tokio::spawn(async move { authed(&router, "GET", "/api/v1/users/ghost/info", None).await });
+    h.server.expect(code::GET_PEER_ADDRESS).await;
+    h.server
+        .send_peer_address("ghost", "0.0.0.0:0".parse().unwrap());
+    let (status, body) = request.await.unwrap();
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(body["error"], "user is offline");
+}

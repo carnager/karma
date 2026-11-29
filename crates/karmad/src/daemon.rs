@@ -9,7 +9,10 @@ use karma_api as api;
 use karma_core::client::download::safe_folder_name;
 use karma_core::server::ServerError;
 use karma_core::session::SessionError;
-use karma_core::{Client, ClientConfig, ClientEvent, DownloadRequest, SessionConfig};
+use karma_core::{
+    Client, ClientConfig, ClientEvent, DownloadRequest, DownloadState, DownloadUpdate,
+    RequestError, SessionConfig,
+};
 use karma_proto::server::ServerResponse;
 use karma_store::{Store, StoreError};
 use thiserror::Error;
@@ -43,6 +46,14 @@ pub enum DaemonError {
     BadRequest(String),
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// The peer is offline, unreachable, or broke the connection.
+    #[error("{0}")]
+    Peer(String),
+    #[error("{0} did not answer in time")]
+    Timeout(String),
+    /// The request doesn't fit the current state.
+    #[error("{0}")]
+    Conflict(String),
 }
 
 struct SearchEntry {
@@ -85,6 +96,14 @@ enum Ended {
 /// whole daemon down with it.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn peer_error(error: RequestError) -> DaemonError {
+    match error {
+        RequestError::SessionClosed(_) => DaemonError::NotConnected,
+        RequestError::Peer(reason) => DaemonError::Peer(reason),
+        RequestError::Timeout(username) => DaemonError::Timeout(username),
+    }
 }
 
 fn unix_now() -> u64 {
@@ -253,6 +272,92 @@ impl Daemon {
         }
         self.publish(api::Event::DownloadRemoved { id });
         Ok(())
+    }
+
+    /// Forgets downloads in a finished state: `finished` (all of them),
+    /// `completed`, `failed` or `cancelled`.
+    pub fn clear_downloads(&self, state: &str) -> Result<Vec<u64>, DaemonError> {
+        let states: &[&str] = match state {
+            "finished" => &["completed", "failed", "cancelled"],
+            "completed" => &["completed"],
+            "failed" => &["failed"],
+            "cancelled" => &["cancelled"],
+            _ => {
+                return Err(DaemonError::BadRequest(
+                    "state must be finished, completed, failed or cancelled".into(),
+                ));
+            }
+        };
+        let ids = lock(&self.store).remove_in_states(states)?;
+        for &id in &ids {
+            self.publish(api::Event::DownloadRemoved { id });
+        }
+        Ok(ids)
+    }
+
+    /// Starts a failed or cancelled download again; a partial file resumes.
+    pub fn retry_download(&self, id: u64) -> Result<api::Download, DaemonError> {
+        let store = lock(&self.store);
+        let stored = store
+            .download(id)?
+            .ok_or(DaemonError::NotFound("download"))?;
+        if !matches!(
+            stored.state,
+            DownloadState::Failed { .. } | DownloadState::Cancelled
+        ) {
+            return Err(DaemonError::Conflict(
+                "only failed or cancelled downloads can be retried".into(),
+            ));
+        }
+        store.record(&DownloadUpdate {
+            id,
+            username: stored.request.username.clone(),
+            path: stored.request.path.clone(),
+            state: DownloadState::Waiting,
+        })?;
+        let stored = store
+            .download(id)?
+            .ok_or(DaemonError::NotFound("download"))?;
+        drop(store);
+        if let Some(client) = lock(&self.client).clone() {
+            let _ = client.download_with_id(id, stored.request.clone());
+        }
+        let download = convert::download(&stored);
+        self.publish(api::Event::Download(download.clone()));
+        Ok(download)
+    }
+
+    // --- users ---
+
+    pub async fn user_info(&self, username: &str) -> Result<api::UserInfo, DaemonError> {
+        let info = self
+            .client()?
+            .user_info(username)
+            .await
+            .map_err(peer_error)?;
+        Ok(api::UserInfo {
+            username: username.to_owned(),
+            description: info.description,
+            has_picture: info.picture.is_some(),
+            upload_slots: info.upload_slots,
+            queue_length: info.queue_length,
+            slot_free: info.slot_free,
+        })
+    }
+
+    /// The user's picture, if they have one.
+    pub async fn user_picture(&self, username: &str) -> Result<Option<Vec<u8>>, DaemonError> {
+        let info = self
+            .client()?
+            .user_info(username)
+            .await
+            .map_err(peer_error)?;
+        Ok(info.picture.filter(|p| !p.is_empty()))
+    }
+
+    pub async fn shares(&self, username: &str) -> Result<api::Shares, DaemonError> {
+        let list = self.client()?.browse(username).await.map_err(peer_error)?;
+        Ok(convert::shares(username, &list))
     }
 
     // --- the connection ---

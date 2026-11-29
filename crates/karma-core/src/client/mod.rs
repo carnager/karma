@@ -18,7 +18,7 @@ use karma_proto::peer::{PeerMessage, SearchResponse, SharedFileList, TransferDir
 use karma_proto::server::{ServerRequest, ServerResponse};
 use karma_proto::types::{ConnectionType, UserStatus};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tokio_util::codec::Framed;
 use tracing::{debug, warn};
@@ -34,6 +34,12 @@ pub const FILE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often a failed or interrupted download is queued again before we
 /// give up.
 pub const MAX_RETRIES: u32 = 3;
+
+/// How long a peer gets to send its share list. Big shares take a while.
+pub const BROWSE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long a peer gets to answer a user info request.
+pub const USER_INFO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Reason we give peers that ask us for files; we don't share any yet.
 const NOT_SHARED: &str = "File not shared.";
@@ -178,6 +184,26 @@ enum Command {
     Cancel {
         id: DownloadId,
     },
+    Browse {
+        username: String,
+        reply: oneshot::Sender<Result<SharedFileList, String>>,
+    },
+    UserInfo {
+        username: String,
+        reply: oneshot::Sender<Result<UserInfo, String>>,
+    },
+}
+
+/// A request to a peer that didn't work out.
+#[derive(Debug, thiserror::Error)]
+pub enum RequestError {
+    #[error(transparent)]
+    SessionClosed(#[from] SessionClosed),
+    /// The peer is offline, unreachable, or the connection broke.
+    #[error("{0}")]
+    Peer(String),
+    #[error("{0} did not answer in time")]
+    Timeout(String),
 }
 
 impl Client {
@@ -206,6 +232,8 @@ impl Client {
             watched: HashSet::new(),
             offline: HashSet::new(),
             came_online: HashMap::new(),
+            browses: HashMap::new(),
+            infos: HashMap::new(),
         };
         tokio::spawn(actor.run());
         let client = Self {
@@ -258,6 +286,38 @@ impl Client {
     /// the same file resumes it.
     pub fn cancel_download(&self, id: DownloadId) -> Result<(), SessionClosed> {
         self.command(Command::Cancel { id })
+    }
+
+    /// Asks a peer for its complete share listing.
+    pub async fn browse(&self, username: &str) -> Result<SharedFileList, RequestError> {
+        let (reply, rx) = oneshot::channel();
+        self.command(Command::Browse {
+            username: username.to_owned(),
+            reply,
+        })?;
+        Self::wait(username, BROWSE_TIMEOUT, rx).await
+    }
+
+    /// Asks a peer for its description, picture and upload slots.
+    pub async fn user_info(&self, username: &str) -> Result<UserInfo, RequestError> {
+        let (reply, rx) = oneshot::channel();
+        self.command(Command::UserInfo {
+            username: username.to_owned(),
+            reply,
+        })?;
+        Self::wait(username, USER_INFO_TIMEOUT, rx).await
+    }
+
+    async fn wait<T>(
+        username: &str,
+        timeout: Duration,
+        rx: oneshot::Receiver<Result<T, String>>,
+    ) -> Result<T, RequestError> {
+        match tokio::time::timeout(timeout, rx).await {
+            Err(_) => Err(RequestError::Timeout(username.to_owned())),
+            Ok(Err(_)) => Err(SessionClosed.into()),
+            Ok(Ok(result)) => result.map_err(RequestError::Peer),
+        }
     }
 
     fn command(&self, command: Command) -> Result<(), SessionClosed> {
@@ -357,6 +417,10 @@ struct Actor {
     /// When each watched user was last reported online, to spot connection
     /// attempts that started before they came back.
     came_online: HashMap<String, Instant>,
+    /// Callers waiting for a user's share list.
+    browses: HashMap<String, Vec<oneshot::Sender<Result<SharedFileList, String>>>>,
+    /// Callers waiting for a user's info.
+    infos: HashMap<String, Vec<oneshot::Sender<Result<UserInfo, String>>>>,
 }
 
 impl Actor {
@@ -443,7 +507,12 @@ impl Actor {
                     .send(ServerRequest::FileSearch { token, query });
             }
             Command::Download { id, request } => {
-                if self.downloads.contains_key(&id) {
+                // A finished download may be started again under its id.
+                if self
+                    .downloads
+                    .get(&id)
+                    .is_some_and(|d| !d.state.is_finished())
+                {
                     warn!(id, "ignoring download with an id already in use");
                     return;
                 }
@@ -468,6 +537,16 @@ impl Actor {
                 self.emit_download(id).await;
                 self.watch(id);
                 self.queue_changed = true;
+            }
+            Command::Browse { username, reply } => {
+                if add_waiter(&mut self.browses, &username, reply) {
+                    self.send_to(&username, PeerMessage::SharedFileListRequest);
+                }
+            }
+            Command::UserInfo { username, reply } => {
+                if add_waiter(&mut self.infos, &username, reply) {
+                    self.send_to(&username, PeerMessage::UserInfoRequest);
+                }
             }
             Command::Cancel { id } => {
                 let Some(download) = self.downloads.get_mut(&id) else {
@@ -534,39 +613,7 @@ impl Actor {
         match internal {
             Internal::Connected { username, result } => match result {
                 Ok(stream) => self.attach(username, stream, false).await,
-                Err(failure) => {
-                    let Some(Link::Connecting { since, .. }) = self.peers.get(&username) else {
-                        // The peer reached us on its own meanwhile.
-                        return;
-                    };
-                    let stale = self
-                        .came_online
-                        .get(&username)
-                        .is_some_and(|online| online > since);
-                    self.peers.remove(&username);
-                    let state = match failure {
-                        // The user came back while we were trying: try again.
-                        ConnectFailure::Offline if stale => {
-                            self.queue_changed = true;
-                            DownloadState::Waiting
-                        }
-                        ConnectFailure::Offline => {
-                            self.offline.insert(username.clone());
-                            DownloadState::Offline
-                        }
-                        ConnectFailure::Failed(reason) => {
-                            for id in
-                                self.downloads_of(&username, |s| *s == DownloadState::Connecting)
-                            {
-                                self.unreachable(id, reason.clone()).await;
-                            }
-                            return;
-                        }
-                    };
-                    for id in self.downloads_of(&username, |s| *s == DownloadState::Connecting) {
-                        self.set_state(id, state.clone()).await;
-                    }
-                }
+                Err(failure) => self.on_connect_failed(username, failure).await,
             },
             Internal::Message { username, message } => {
                 if let Some(Link::Up { last_used, .. }) = self.peers.get_mut(&username) {
@@ -631,6 +678,46 @@ impl Actor {
         }
     }
 
+    /// A connection attempt to `username` failed: tell everyone waiting for
+    /// the peer.
+    async fn on_connect_failed(&mut self, username: String, failure: ConnectFailure) {
+        let Some(Link::Connecting { since, .. }) = self.peers.get(&username) else {
+            // The peer reached us on its own meanwhile.
+            return;
+        };
+        let stale = self
+            .came_online
+            .get(&username)
+            .is_some_and(|online| online > since);
+        self.peers.remove(&username);
+        let reason = match &failure {
+            ConnectFailure::Offline => "user is offline".to_owned(),
+            ConnectFailure::Failed(reason) => reason.clone(),
+        };
+        answer_all(&mut self.browses, &username, &Err(reason.clone()));
+        answer_all(&mut self.infos, &username, &Err(reason));
+        let state = match failure {
+            // The user came back while we were trying: try again.
+            ConnectFailure::Offline if stale => {
+                self.queue_changed = true;
+                DownloadState::Waiting
+            }
+            ConnectFailure::Offline => {
+                self.offline.insert(username.clone());
+                DownloadState::Offline
+            }
+            ConnectFailure::Failed(reason) => {
+                for id in self.downloads_of(&username, |s| *s == DownloadState::Connecting) {
+                    self.unreachable(id, reason.clone()).await;
+                }
+                return;
+            }
+        };
+        for id in self.downloads_of(&username, |s| *s == DownloadState::Connecting) {
+            self.set_state(id, state.clone()).await;
+        }
+    }
+
     /// The peer couldn't be reached: try again later, or give up after too
     /// many attempts.
     async fn unreachable(&mut self, id: DownloadId, reason: String) {
@@ -685,30 +772,7 @@ impl Actor {
                 token,
                 path,
                 size,
-            } => {
-                let accept = self.find_download(&username, &path, |s| {
-                    s.is_active() && !matches!(s, DownloadState::Transferring { .. })
-                });
-                let reply = PeerMessage::TransferResponse {
-                    token,
-                    allowed: accept.is_some(),
-                    size: None,
-                    reason: accept.is_none().then(|| "Cancelled".to_owned()),
-                };
-                self.send_to(&username, reply);
-                if let Some(id) = accept {
-                    let size = size.unwrap_or(0);
-                    if let Some(download) = self.downloads.get_mut(&id) {
-                        download.token = Some(token);
-                    }
-                    self.set_state(id, DownloadState::Starting { size }).await;
-                    let internal = self.internal_tx.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(FILE_CONNECTION_TIMEOUT).await;
-                        let _ = internal.send(Internal::FileTimeout { id, token });
-                    });
-                }
-            }
+            } => self.on_upload_offer(&username, token, &path, size).await,
             PeerMessage::TransferRequest { token, .. } => {
                 let reply = PeerMessage::TransferResponse {
                     token,
@@ -760,11 +824,43 @@ impl Actor {
                 let list = SharedFileList::default();
                 self.send_to(&username, PeerMessage::SharedFileListResponse(list));
             }
+            PeerMessage::SharedFileListResponse(list) => {
+                answer_all(&mut self.browses, &username, &Ok(list));
+            }
+            PeerMessage::UserInfoResponse(info) => {
+                answer_all(&mut self.infos, &username, &Ok(info));
+            }
             other => debug!(
                 peer = username,
                 code = other.code(),
                 "ignoring peer message"
             ),
+        }
+    }
+
+    /// The peer is ready to send us `path`: accept if we still want it.
+    async fn on_upload_offer(&mut self, username: &str, token: u32, path: &str, size: Option<u64>) {
+        let accept = self.find_download(username, path, |s| {
+            s.is_active() && !matches!(s, DownloadState::Transferring { .. })
+        });
+        let reply = PeerMessage::TransferResponse {
+            token,
+            allowed: accept.is_some(),
+            size: None,
+            reason: accept.is_none().then(|| "Cancelled".to_owned()),
+        };
+        self.send_to(username, reply);
+        if let Some(id) = accept {
+            let size = size.unwrap_or(0);
+            if let Some(download) = self.downloads.get_mut(&id) {
+                download.token = Some(token);
+            }
+            self.set_state(id, DownloadState::Starting { size }).await;
+            let internal = self.internal_tx.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(FILE_CONNECTION_TIMEOUT).await;
+                let _ = internal.send(Internal::FileTimeout { id, token });
+            });
         }
     }
 
@@ -1045,6 +1141,30 @@ impl Actor {
             self.set_state(id, DownloadState::Queued { place: None })
                 .await;
         }
+    }
+}
+
+/// Adds a caller waiting for an answer from `username`. Returns whether the
+/// request still has to be sent, i.e. nobody else is already waiting.
+fn add_waiter<T>(
+    waiting: &mut HashMap<String, Vec<oneshot::Sender<T>>>,
+    username: &str,
+    reply: oneshot::Sender<T>,
+) -> bool {
+    let waiters = waiting.entry(username.to_owned()).or_default();
+    waiters.retain(|w| !w.is_closed());
+    waiters.push(reply);
+    waiters.len() == 1
+}
+
+/// Hands `answer` to everyone waiting for `username`.
+fn answer_all<T: Clone>(
+    waiting: &mut HashMap<String, Vec<oneshot::Sender<T>>>,
+    username: &str,
+    answer: &T,
+) {
+    for waiter in waiting.remove(username).unwrap_or_default() {
+        let _ = waiter.send(answer.clone());
     }
 }
 

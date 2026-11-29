@@ -74,6 +74,9 @@ is public.
 | `POST /connect` | reconnect now (e.g. after the account was used elsewhere) |
 | `GET/POST /searches`, `GET/DELETE /searches/{id}` | searches and their results |
 | `GET/POST /downloads`, `DELETE /downloads/{id}` | the download queue |
+| `DELETE /downloads?state=finished` | forget finished (or `completed`, `failed`, `cancelled`) downloads |
+| `POST /downloads/{id}/retry` | start a failed or cancelled download again |
+| `GET /users/{name}/info`, `/picture`, `/shares` | ask a user about themselves, browse their files |
 | `GET /events` | WebSocket of JSON events: status, downloads, search results |
 
 ```sh

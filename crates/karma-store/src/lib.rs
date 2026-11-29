@@ -158,6 +158,23 @@ impl Store {
         self.query("SELECT * FROM downloads ORDER BY id")
     }
 
+    /// Forgets every download in one of `states` (`completed`, `failed`,
+    /// `cancelled`, …) and returns their ids.
+    pub fn remove_in_states(&self, states: &[&str]) -> Result<Vec<DownloadId>, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut ids = Vec::new();
+        for state in states {
+            let mut stmt = tx.prepare("DELETE FROM downloads WHERE state = ?1 RETURNING id")?;
+            let rows = stmt.query_map([state], |row| row.get::<_, i64>(0))?;
+            for id in rows {
+                ids.push(id_from_row(id?));
+            }
+        }
+        tx.commit()?;
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
     /// Forgets a download. Returns whether it existed.
     pub fn remove(&self, id: DownloadId) -> Result<bool, StoreError> {
         let removed = self
@@ -431,6 +448,37 @@ mod tests {
         assert!(store.remove(id).unwrap());
         assert!(!store.remove(id).unwrap());
         assert_eq!(store.downloads().unwrap(), Vec::<StoredDownload>::new());
+    }
+
+    #[test]
+    fn remove_by_state() {
+        let store = Store::open_in_memory().unwrap();
+        let done = store.add_download(&request("done.flac")).unwrap();
+        let failed = store.add_download(&request("failed.flac")).unwrap();
+        let waiting = store.add_download(&request("waiting.flac")).unwrap();
+        store
+            .record(&update(
+                done,
+                DownloadState::Completed {
+                    path: "/dl/done.flac".into(),
+                    size: 1,
+                },
+            ))
+            .unwrap();
+        store
+            .record(&update(
+                failed,
+                DownloadState::Failed {
+                    reason: "nope".into(),
+                },
+            ))
+            .unwrap();
+        let removed = store
+            .remove_in_states(&["completed", "failed", "cancelled"])
+            .unwrap();
+        assert_eq!(removed, [done, failed]);
+        let left: Vec<_> = store.downloads().unwrap().iter().map(|d| d.id).collect();
+        assert_eq!(left, [waiting]);
     }
 
     #[test]

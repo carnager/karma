@@ -2,7 +2,7 @@
 
 use karma_api as api;
 use karma_core::DownloadState;
-use karma_proto::peer::{FileEntry, SearchResponse};
+use karma_proto::peer::{FileEntry, SearchResponse, SharedFileList};
 use karma_store::StoredDownload;
 
 pub fn download(d: &StoredDownload) -> api::Download {
@@ -56,5 +56,28 @@ pub fn file(f: &FileEntry) -> api::File {
         vbr: a.vbr,
         sample_rate: a.sample_rate,
         bit_depth: a.bit_depth,
+    }
+}
+
+/// A share listing, with each file's full remote path so it can be passed
+/// straight to a download.
+pub fn shares(username: &str, list: &SharedFileList) -> api::Shares {
+    api::Shares {
+        username: username.to_owned(),
+        folders: list
+            .folders
+            .iter()
+            .map(|folder| api::Folder {
+                path: folder.path.clone(),
+                files: folder
+                    .files
+                    .iter()
+                    .map(|f| api::File {
+                        path: format!("{}\\{}", folder.path, f.name),
+                        ..file(f)
+                    })
+                    .collect(),
+            })
+            .collect(),
     }
 }
