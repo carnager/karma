@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+rust-version = "1.91"
+
+[workspace.dependencies]
+karma-config = { path = "crates/karma-config" }
+karma-core = { path = "crates/karma-core" }
+karma-proto = { path = "crates/karma-proto" }
+karma-store = { path = "crates/karma-store" }
+
+bytes = "1.12"
+flate2 = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+md-5 = "0.11"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
+socket2 = { version = "0.6", features = ["all"] }
+thiserror = "2"
+tokio = { version = "1.54", features = ["fs", "net", "time", "rt-multi-thread", "macros", "io-util", "signal"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+similar_names = "allow"

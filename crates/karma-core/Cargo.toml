@@ -1,0 +1,26 @@
+[package]
+name = "karma-core"
+description = "Async Soulseek networking: server session, peers, transfers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+karma-proto.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+karma-config.workspace = true
+karma-store.workspace = true
+tempfile.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

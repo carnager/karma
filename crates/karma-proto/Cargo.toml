@@ -1,0 +1,15 @@
+[package]
+name = "karma-proto"
+description = "Soulseek wire protocol: message encoding and decoding, no I/O"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+flate2.workspace = true
+md-5.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

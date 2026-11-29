@@ -1,0 +1,415 @@
+//! Karma's persistent state in SQLite, starting with the download queue.
+//!
+//! The store follows the client: feed it every [`DownloadUpdate`] and it
+//! keeps the queue on disk. After a restart, [`Store::unfinished`] returns the
+//! downloads to hand back to the client; partial files resume on their own.
+
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::{env, fs};
+
+use karma_core::{DownloadId, DownloadRequest, DownloadState, DownloadUpdate};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use thiserror::Error;
+
+/// Schema migrations, applied in order; the index is `user_version`.
+const MIGRATIONS: &[&str] = &["CREATE TABLE downloads (
+        id          INTEGER PRIMARY KEY,
+        username    TEXT NOT NULL,
+        path        TEXT NOT NULL,
+        directory   TEXT NOT NULL,
+        state       TEXT NOT NULL,
+        place       INTEGER,
+        size        INTEGER,
+        bytes       INTEGER,
+        final_path  TEXT,
+        reason      TEXT,
+        created_at  INTEGER NOT NULL,
+        updated_at  INTEGER NOT NULL
+    );
+    CREATE INDEX downloads_state ON downloads (state);"];
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("database error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("could not create {}: {source}", path.display())]
+    CreateDir {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("could not determine the state directory: neither XDG_STATE_HOME nor HOME is set")]
+    NoStateDir,
+    #[error("database was written by a newer Karma (schema {found}, we know {known})")]
+    TooNew { found: usize, known: usize },
+}
+
+/// A download as remembered by the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredDownload {
+    pub id: DownloadId,
+    pub request: DownloadRequest,
+    pub state: DownloadState,
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    /// `$XDG_STATE_HOME/karma/karma.db`, falling back to `~/.local/state`.
+    pub fn default_path() -> Result<PathBuf, StoreError> {
+        let base = env::var_os("XDG_STATE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+            .ok_or(StoreError::NoStateDir)?;
+        Ok(base.join("karma").join("karma.db"))
+    }
+
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(|source| StoreError::CreateDir {
+                path: dir.to_owned(),
+                source,
+            })?;
+        }
+        Self::init(Connection::open(path)?)
+    }
+
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(mut conn: Connection) -> Result<Self, StoreError> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let version = usize::try_from(version).unwrap_or(usize::MAX);
+        if version > MIGRATIONS.len() {
+            return Err(StoreError::TooNew {
+                found: version,
+                known: MIGRATIONS.len(),
+            });
+        }
+        for (i, migration) in MIGRATIONS.iter().enumerate().skip(version) {
+            let tx = conn.transaction()?;
+            tx.execute_batch(migration)?;
+            tx.pragma_update(
+                None,
+                "user_version",
+                i64::try_from(i + 1).unwrap_or(i64::MAX),
+            )?;
+            tx.commit()?;
+        }
+        Ok(Self { conn })
+    }
+
+    /// Records a new download and returns its id, to pass to
+    /// `Client::download_with_id`.
+    pub fn add_download(&self, request: &DownloadRequest) -> Result<DownloadId, StoreError> {
+        let now = now();
+        self.conn.execute(
+            "INSERT INTO downloads (username, path, directory, state, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'waiting', ?4, ?4)",
+            params![
+                request.username,
+                request.path,
+                request.directory.to_string_lossy(),
+                now
+            ],
+        )?;
+        Ok(id_from_row(self.conn.last_insert_rowid()))
+    }
+
+    /// Remembers the latest state of a download. Unknown ids are ignored.
+    pub fn record(&self, update: &DownloadUpdate) -> Result<(), StoreError> {
+        let row = StateRow::from(&update.state);
+        self.conn.execute(
+            "UPDATE downloads SET state = ?2, place = ?3, size = ?4, bytes = ?5,
+                 final_path = ?6, reason = ?7, updated_at = ?8
+             WHERE id = ?1",
+            params![
+                id_to_row(update.id),
+                row.state,
+                row.place,
+                row.size,
+                row.bytes,
+                row.final_path,
+                row.reason,
+                now()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Downloads that haven't completed, failed or been cancelled, oldest
+    /// first.
+    pub fn unfinished(&self) -> Result<Vec<StoredDownload>, StoreError> {
+        self.query(
+            "SELECT * FROM downloads
+             WHERE state NOT IN ('completed', 'failed', 'cancelled')
+             ORDER BY id",
+        )
+    }
+
+    /// Every download, oldest first.
+    pub fn downloads(&self) -> Result<Vec<StoredDownload>, StoreError> {
+        self.query("SELECT * FROM downloads ORDER BY id")
+    }
+
+    pub fn download(&self, id: DownloadId) -> Result<Option<StoredDownload>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT * FROM downloads WHERE id = ?1",
+                [id_to_row(id)],
+                read_download,
+            )
+            .optional()?)
+    }
+
+    fn query(&self, sql: &str) -> Result<Vec<StoredDownload>, StoreError> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map([], read_download)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+}
+
+/// A [`DownloadState`] flattened into columns.
+struct StateRow {
+    state: &'static str,
+    place: Option<i64>,
+    size: Option<i64>,
+    bytes: Option<i64>,
+    final_path: Option<String>,
+    reason: Option<String>,
+}
+
+impl From<&DownloadState> for StateRow {
+    fn from(state: &DownloadState) -> Self {
+        let mut row = Self {
+            state: "",
+            place: None,
+            size: None,
+            bytes: None,
+            final_path: None,
+            reason: None,
+        };
+        row.state = match state {
+            DownloadState::Waiting => "waiting",
+            DownloadState::Offline => "offline",
+            DownloadState::Connecting => "connecting",
+            DownloadState::Queued { place } => {
+                row.place = place.map(i64::from);
+                "queued"
+            }
+            DownloadState::Starting { size } => {
+                row.size = Some(to_i64(*size));
+                "starting"
+            }
+            DownloadState::Transferring { bytes, size } => {
+                row.size = Some(to_i64(*size));
+                row.bytes = Some(to_i64(*bytes));
+                "transferring"
+            }
+            DownloadState::Completed { path, size } => {
+                row.size = Some(to_i64(*size));
+                row.bytes = Some(to_i64(*size));
+                row.final_path = Some(path.to_string_lossy().into_owned());
+                "completed"
+            }
+            DownloadState::Failed { reason } => {
+                row.reason = Some(reason.clone());
+                "failed"
+            }
+            DownloadState::Cancelled => "cancelled",
+        };
+        row
+    }
+}
+
+fn read_download(row: &Row<'_>) -> rusqlite::Result<StoredDownload> {
+    let size = || {
+        row.get::<_, Option<i64>>("size")
+            .map(|v| v.map_or(0, to_u64))
+    };
+    let state: String = row.get("state")?;
+    let state = match state.as_str() {
+        "waiting" => DownloadState::Waiting,
+        "offline" => DownloadState::Offline,
+        "connecting" => DownloadState::Connecting,
+        "queued" => DownloadState::Queued {
+            place: row
+                .get::<_, Option<i64>>("place")?
+                .and_then(|p| u32::try_from(p).ok()),
+        },
+        "starting" => DownloadState::Starting { size: size()? },
+        "transferring" => DownloadState::Transferring {
+            bytes: row.get::<_, Option<i64>>("bytes")?.map_or(0, to_u64),
+            size: size()?,
+        },
+        "completed" => DownloadState::Completed {
+            path: PathBuf::from(
+                row.get::<_, Option<String>>("final_path")?
+                    .unwrap_or_default(),
+            ),
+            size: size()?,
+        },
+        "cancelled" => DownloadState::Cancelled,
+        other => DownloadState::Failed {
+            reason: row
+                .get::<_, Option<String>>("reason")?
+                .unwrap_or_else(|| format!("unknown state {other}")),
+        },
+    };
+    Ok(StoredDownload {
+        id: id_from_row(row.get("id")?),
+        request: DownloadRequest {
+            username: row.get("username")?,
+            path: row.get("path")?,
+            directory: PathBuf::from(row.get::<_, String>("directory")?),
+        },
+        state,
+    })
+}
+
+// SQLite integers are i64; ids and sizes never get near the sign bit.
+fn to_i64(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn to_u64(v: i64) -> u64 {
+    u64::try_from(v).unwrap_or(0)
+}
+
+fn id_to_row(id: DownloadId) -> i64 {
+    to_i64(id)
+}
+
+fn id_from_row(id: i64) -> DownloadId {
+    to_u64(id)
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| to_i64(d.as_secs()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(path: &str) -> DownloadRequest {
+        DownloadRequest {
+            username: "alice".into(),
+            path: path.into(),
+            directory: PathBuf::from("/dl/Album"),
+        }
+    }
+
+    fn update(id: DownloadId, state: DownloadState) -> DownloadUpdate {
+        DownloadUpdate {
+            id,
+            username: "alice".into(),
+            path: "x".into(),
+            state,
+        }
+    }
+
+    #[test]
+    fn every_state_round_trips() {
+        let store = Store::open_in_memory().unwrap();
+        let id = store.add_download(&request("a.flac")).unwrap();
+        for state in [
+            DownloadState::Waiting,
+            DownloadState::Offline,
+            DownloadState::Connecting,
+            DownloadState::Queued { place: None },
+            DownloadState::Queued { place: Some(7) },
+            DownloadState::Starting {
+                size: 5_000_000_000,
+            },
+            DownloadState::Transferring {
+                bytes: 10,
+                size: 5_000_000_000,
+            },
+            DownloadState::Completed {
+                path: PathBuf::from("/dl/Album/a (1).flac"),
+                size: 5_000_000_000,
+            },
+            DownloadState::Failed {
+                reason: "Too many files".into(),
+            },
+            DownloadState::Cancelled,
+        ] {
+            store.record(&update(id, state.clone())).unwrap();
+            assert_eq!(store.download(id).unwrap().unwrap().state, state);
+        }
+    }
+
+    #[test]
+    fn unfinished_downloads_survive_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state/karma.db");
+        {
+            let store = Store::open(&path).unwrap();
+            let done = store.add_download(&request("done.flac")).unwrap();
+            let failed = store.add_download(&request("failed.flac")).unwrap();
+            store.add_download(&request("queued.flac")).unwrap();
+            store.add_download(&request("half.flac")).unwrap();
+            store
+                .record(&update(
+                    done,
+                    DownloadState::Completed {
+                        path: "/dl/done.flac".into(),
+                        size: 1,
+                    },
+                ))
+                .unwrap();
+            store
+                .record(&update(
+                    failed,
+                    DownloadState::Failed {
+                        reason: "nope".into(),
+                    },
+                ))
+                .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let unfinished: Vec<String> = store
+            .unfinished()
+            .unwrap()
+            .into_iter()
+            .map(|d| d.request.path)
+            .collect();
+        assert_eq!(unfinished, ["queued.flac", "half.flac"]);
+        assert_eq!(store.downloads().unwrap().len(), 4);
+        assert_eq!(
+            store.unfinished().unwrap()[0].request,
+            request("queued.flac")
+        );
+    }
+
+    #[test]
+    fn rejects_newer_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("karma.db");
+        Connection::open(&path)
+            .unwrap()
+            .pragma_update(None, "user_version", 99)
+            .unwrap();
+        assert!(matches!(
+            Store::open(&path),
+            Err(StoreError::TooNew { found: 99, .. })
+        ));
+    }
+
+    #[test]
+    fn unknown_ids_are_ignored() {
+        let store = Store::open_in_memory().unwrap();
+        store.record(&update(42, DownloadState::Cancelled)).unwrap();
+        assert!(store.download(42).unwrap().is_none());
+    }
+}

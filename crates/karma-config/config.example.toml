@@ -1,0 +1,33 @@
+# Karma configuration.
+#
+# Default location: $XDG_CONFIG_HOME/karma/config.toml
+#                   (usually ~/.config/karma/config.toml)
+
+[soulseek]
+# Your existing Soulseek account. The server has no password reset, so keep
+# the password somewhere safe.
+username = "your-username"
+
+# Either the password itself (then make this file private: chmod 600 it)...
+password = "your-password"
+
+# ...or a command that prints the password on its first line:
+# password_command = "pass show soulseek"
+
+# server = "server.slsknet.org:2242"
+
+[network]
+# Port other peers connect to. Forward it (TCP) in your router, or peers
+# behind a firewall can't reach you. If it's taken, a free port is used.
+# listen_port = 2234
+
+# Open peer connections at most. Searches open thousands; beyond this limit
+# the least recently used idle ones are closed.
+# max_peer_connections = 500
+
+[downloads]
+# Where finished downloads go; `~/` is your home directory.
+# directory = "~/Downloads/karma"
+
+# How many downloads are requested from peers at once; the rest wait.
+# max_active = 50

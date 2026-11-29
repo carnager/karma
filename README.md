@@ -1,0 +1,90 @@
+# Karma
+
+A Soulseek client built as a daemon (`karmad`) with a proper API, a streamlined
+web UI, and later a native desktop client. Everything talks to the daemon over
+the same public API.
+
+## Layout
+
+```
+crates/
+  karma-proto   Soulseek wire protocol: framing, message encode/decode. No I/O.
+  karma-core    Async networking on tokio: server connection, session, peer
+                connections (direct and firewalled), listener, and the client
+                (one connection per peer, searches, resumable downloads).
+  karma-config  The TOML config file.
+  karma-store   Persistent state in SQLite (download queue so far).
+```
+
+Planned:
+
+```
+  karma-shares      share index (SQLite FTS5), folder watcher, audio metadata
+  karma-api-types   serde types for the HTTP/WebSocket API, shared by daemon and clients
+  karma-client      typed async Rust client for the API (used by the native client and CLI)
+  karmad            the daemon: session logic, persistence, axum API, embedded web UI
+web/                Svelte 5 + Tailwind UI, built to static files and embedded in karmad
+```
+
+The native client builds on `karma-client`, so it never speaks Soulseek
+itself and can run on a different machine than the daemon.
+
+## Try it
+
+```sh
+cargo test --workspace
+
+# Log in and watch what the server sends.
+cargo run -p karma-core --example login -- --seconds 30
+
+# Connect to a user, show their info and browse their shares.
+cargo run -p karma-core --example peer -- --user SOMEONE
+
+# Search and print results as they arrive.
+cargo run -p karma-core --example search -- "artist album" --seconds 20
+
+# Queue downloads and run the queue; it survives restarts and partial files
+# resume. Without arguments it continues the saved queue; --list shows it.
+cargo run -p karma-core --example download -- --user SOMEONE --path 'Music\Album\01.flac'
+cargo run -p karma-core --example download
+cargo run -p karma-core --example download -- --list
+```
+
+The queue lives in `~/.local/state/karma/karma.db` (`$XDG_STATE_HOME`). Downloads from users who are
+offline wait (without taking a download slot) and continue when the server
+reports them back online.
+
+## Configuration
+
+`~/.config/karma/config.toml` (or `$XDG_CONFIG_HOME/karma/config.toml`); the
+documented format is in
+[`crates/karma-config/config.example.toml`](crates/karma-config/config.example.toml).
+Unknown keys are errors. The password can come from `password_command`
+(e.g. `pass show soulseek`) instead of the file.
+
+Soulseek creates an account on first login and has no password reset, so the
+config (or your password manager) is the only copy. Server rules forbid
+scripts that generate usernames; use one fixed account.
+
+## Protocol notes
+
+- Reference: Nicotine+ `doc/SLSKPROTOCOL.md`.
+- We log in as major version `177`, which is reserved for experimental clients.
+  Request a dedicated version from the Soulseek admins before a public release.
+- soulseek-rs (MIT) is a second reference for behaviour the spec leaves
+  implicit, and a local interop partner: Karma browses a soulseek-rs instance
+  over both the direct and the firewalled path.
+- Don't invent protocol extensions. Interoperability with Nicotine+, SoulseekQt
+  and slskd comes first.
+
+## Roadmap
+
+1. ~~Server framing, login~~
+2. ~~Peer connections: direct, indirect (`ConnectToPeer`/`PierceFirewall`), listener~~
+3. ~~Searching and streaming search results~~
+4. ~~Downloads: queueing, transfer negotiation, resume, persistent queue,
+   limits~~
+5. `karmad` with REST + WebSocket events + OpenAPI, then the web UI (Search, Transfers)
+6. Sharing: index, uploads, slots, distributed network, UPnP/NAT-PMP
+7. Chat, rooms, browse, wishlists
+8. Native client on `karma-client`

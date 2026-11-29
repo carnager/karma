@@ -1,0 +1,524 @@
+//! A logged-in session: the server connection, the peer listener, and the
+//! bookkeeping needed to reach peers directly or through the server.
+//!
+//! A background task owns the server connection. [`Session`] is a cheap,
+//! cloneable handle to it; the task stops once every handle is dropped.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use karma_proto::peer_init::PeerInit;
+use karma_proto::server::{ServerRequest, ServerResponse};
+use karma_proto::types::{ConnectionType, Secret, UserStatus};
+use thiserror::Error;
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot};
+use tracing::debug;
+
+use crate::listener::{self, Handshake};
+use crate::{LoginInfo, ServerConnection, ServerError, peer};
+
+/// How long [`Session::connect_peer`] tries before giving up. Matches the
+/// indirect connection timeout other clients use.
+pub const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long the server gets to answer an address lookup.
+pub const PEER_ADDRESS_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone)]
+pub struct SessionConfig {
+    /// Server address as `host:port`.
+    pub server: String,
+    pub username: String,
+    pub password: Secret,
+    /// Port to accept peer connections on; falls back to a free one if taken.
+    pub listen_port: u16,
+    pub login_timeout: Duration,
+}
+
+/// Things the session tells its owner about.
+#[derive(Debug)]
+pub enum SessionEvent {
+    /// A server message the session doesn't handle itself.
+    Server(ServerResponse),
+    /// A peer connection for us to serve.
+    Peer(IncomingPeer),
+    /// The server connection ended; no further events follow.
+    Closed(ServerError),
+}
+
+/// A peer connection that the peer started: either they connected to our
+/// listener, or they asked the server to have us connect to them and we did.
+#[derive(Debug)]
+pub struct IncomingPeer {
+    pub username: String,
+    pub kind: ConnectionType,
+    /// Zero for direct connections, the server's token for indirect ones.
+    pub token: u32,
+    pub addr: SocketAddr,
+    /// Ready for messages: the init handshake is done.
+    pub stream: TcpStream,
+}
+
+#[derive(Debug, Error)]
+pub enum SessionError {
+    #[error("could not open the peer listener: {0}")]
+    Listen(#[source] io::Error),
+    #[error(transparent)]
+    Server(#[from] ServerError),
+}
+
+#[derive(Debug, Clone, Copy, Error)]
+#[error("the session is closed")]
+pub struct SessionClosed;
+
+#[derive(Debug, Error)]
+pub enum PeerConnectError {
+    #[error("{0} is offline")]
+    Offline(String),
+    #[error(
+        "could not reach {username}: direct connection failed ({direct}) and the peer could not connect to us"
+    )]
+    Unreachable { username: String, direct: String },
+    #[error("timed out connecting to {0}")]
+    Timeout(String),
+    #[error(transparent)]
+    SessionClosed(#[from] SessionClosed),
+}
+
+/// Handle to a running session.
+#[derive(Clone)]
+pub struct Session {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    commands: mpsc::UnboundedSender<Command>,
+    username: String,
+    listen_port: u16,
+    next_token: AtomicU32,
+}
+
+enum Command {
+    Send(ServerRequest),
+    PeerAddress {
+        username: String,
+        reply: oneshot::Sender<Option<SocketAddr>>,
+    },
+    /// Ask the server to have `username` connect to us, and route their
+    /// `PierceFirewall` with `token` back to `reply`.
+    ConnectIndirect {
+        token: u32,
+        username: String,
+        kind: ConnectionType,
+        reply: oneshot::Sender<Pierce>,
+    },
+}
+
+enum Pierce {
+    Connected(TcpStream),
+    /// The peer told the server it can't reach us.
+    Refused,
+}
+
+impl Session {
+    /// Opens the listener, logs in and announces ourselves to the server.
+    pub async fn connect(
+        config: SessionConfig,
+    ) -> Result<(Self, LoginInfo, mpsc::Receiver<SessionEvent>), SessionError> {
+        let listener = listener::bind(config.listen_port)
+            .await
+            .map_err(SessionError::Listen)?;
+        let listen_port = listener.local_addr().map_err(SessionError::Listen)?.port();
+
+        let mut server = ServerConnection::connect(&config.server).await?;
+        let info = server
+            .login(&config.username, config.password, config.login_timeout)
+            .await?;
+        // Until we share files and serve the distributed network, tell the
+        // server so: no shares, and no place in the search tree.
+        for req in [
+            ServerRequest::SetWaitPort {
+                port: u32::from(listen_port),
+            },
+            ServerRequest::SetStatus {
+                status: UserStatus::Online,
+            },
+            ServerRequest::SharedFoldersFiles {
+                folders: 0,
+                files: 0,
+            },
+            ServerRequest::HaveNoParent { no_parent: true },
+            ServerRequest::AcceptChildren { accept: false },
+        ] {
+            server.send(&req).await?;
+        }
+
+        let (handshake_tx, handshake_rx) = mpsc::channel(64);
+        tokio::spawn(listener::run(listener, handshake_tx));
+
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::channel(1024);
+        let (internal_tx, internal_rx) = mpsc::unbounded_channel();
+        let actor = Actor {
+            server,
+            commands: command_rx,
+            handshakes: handshake_rx,
+            events: event_tx,
+            internal_tx,
+            internal_rx,
+            address_waiters: HashMap::new(),
+            pending_pierce: HashMap::new(),
+        };
+        tokio::spawn(actor.run());
+
+        let session = Self {
+            inner: Arc::new(Inner {
+                commands: command_tx,
+                username: config.username,
+                listen_port,
+                next_token: AtomicU32::new(initial_token()),
+            }),
+        };
+        Ok((session, info, event_rx))
+    }
+
+    #[must_use]
+    pub fn username(&self) -> &str {
+        &self.inner.username
+    }
+
+    /// The port peers can reach us on (unless a router is in the way).
+    #[must_use]
+    pub fn listen_port(&self) -> u16 {
+        self.inner.listen_port
+    }
+
+    /// A fresh token for searches, transfers and connection requests.
+    #[must_use]
+    pub fn next_token(&self) -> u32 {
+        self.inner.next_token.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Starts a network-wide search and returns its token.
+    ///
+    /// Results arrive as `FileSearchResponse` messages on incoming peer
+    /// connections (see [`SessionEvent::Peer`]), tagged with this token.
+    pub fn search(&self, query: &str) -> Result<u32, SessionClosed> {
+        let token = self.next_token();
+        self.send(ServerRequest::FileSearch {
+            token,
+            query: query.to_owned(),
+        })?;
+        Ok(token)
+    }
+
+    pub fn send(&self, req: ServerRequest) -> Result<(), SessionClosed> {
+        self.command(Command::Send(req))
+    }
+
+    /// Looks up a user's address; `None` if they are offline. The port is 0
+    /// for users who don't accept connections.
+    pub async fn peer_address(
+        &self,
+        username: &str,
+    ) -> Result<Option<SocketAddr>, PeerConnectError> {
+        let (reply, rx) = oneshot::channel();
+        self.command(Command::PeerAddress {
+            username: username.to_owned(),
+            reply,
+        })?;
+        tokio::time::timeout(PEER_ADDRESS_TIMEOUT, rx)
+            .await
+            .map_err(|_| PeerConnectError::Timeout(username.to_owned()))?
+            .map_err(|_| SessionClosed.into())
+    }
+
+    /// Opens a connection of the given kind to `username`, completing the
+    /// init handshake.
+    ///
+    /// Follows the modern connection order: the direct connection and the
+    /// indirect request (the peer connects to us) start at the same time, and
+    /// whichever succeeds first wins.
+    pub async fn connect_peer(
+        &self,
+        username: &str,
+        kind: ConnectionType,
+    ) -> Result<TcpStream, PeerConnectError> {
+        let (pierce_tx, pierce_rx) = oneshot::channel();
+        self.command(Command::ConnectIndirect {
+            token: self.next_token(),
+            username: username.to_owned(),
+            kind: kind.clone(),
+            reply: pierce_tx,
+        })?;
+        let (addr_tx, addr_rx) = oneshot::channel();
+        self.command(Command::PeerAddress {
+            username: username.to_owned(),
+            reply: addr_tx,
+        })?;
+
+        let direct = async {
+            let addr = addr_rx
+                .await
+                .map_err(|_| Direct::SessionClosed)?
+                .ok_or(Direct::Offline)?;
+            if addr.port() == 0 {
+                let error = io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "peer has no listening port",
+                );
+                return Err(Direct::Failed(error));
+            }
+            peer::connect_direct(addr, self.username(), &kind)
+                .await
+                .map_err(Direct::Failed)
+        };
+        tokio::time::timeout(PEER_CONNECT_TIMEOUT, race(username, direct, pierce_rx))
+            .await
+            .map_err(|_| PeerConnectError::Timeout(username.to_owned()))?
+    }
+
+    fn command(&self, command: Command) -> Result<(), SessionClosed> {
+        self.inner.commands.send(command).map_err(|_| SessionClosed)
+    }
+}
+
+enum Direct {
+    Offline,
+    SessionClosed,
+    Failed(io::Error),
+}
+
+/// Waits for the first of the two connection attempts to succeed, or both to
+/// fail.
+async fn race(
+    username: &str,
+    direct: impl Future<Output = Result<TcpStream, Direct>>,
+    mut pierce: oneshot::Receiver<Pierce>,
+) -> Result<TcpStream, PeerConnectError> {
+    tokio::pin!(direct);
+    let mut direct_error: Option<String> = None;
+    let mut refused = false;
+    loop {
+        tokio::select! {
+            result = &mut direct, if direct_error.is_none() => match result {
+                Ok(stream) => return Ok(stream),
+                Err(Direct::Offline) => return Err(PeerConnectError::Offline(username.to_owned())),
+                Err(Direct::SessionClosed) => return Err(SessionClosed.into()),
+                Err(Direct::Failed(error)) => {
+                    debug!(peer = username, %error, "direct connection failed; waiting for the indirect one");
+                    direct_error = Some(error.to_string());
+                }
+            },
+            result = &mut pierce, if !refused => match result {
+                Ok(Pierce::Connected(stream)) => return Ok(stream),
+                Ok(Pierce::Refused) => refused = true,
+                Err(_) => return Err(SessionClosed.into()),
+            },
+        }
+        if let (Some(direct), true) = (&direct_error, refused) {
+            return Err(PeerConnectError::Unreachable {
+                username: username.to_owned(),
+                direct: direct.clone(),
+            });
+        }
+    }
+}
+
+/// Tokens only need to be unique within a session; starting from the clock
+/// keeps them from repeating across quick restarts.
+fn initial_token() -> u32 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    nanos | 1
+}
+
+struct Actor {
+    server: ServerConnection,
+    commands: mpsc::UnboundedReceiver<Command>,
+    handshakes: mpsc::Receiver<Handshake>,
+    events: mpsc::Sender<SessionEvent>,
+    /// Background tasks queue server messages here.
+    internal_tx: mpsc::UnboundedSender<ServerRequest>,
+    internal_rx: mpsc::UnboundedReceiver<ServerRequest>,
+    address_waiters: HashMap<String, Vec<oneshot::Sender<Option<SocketAddr>>>>,
+    pending_pierce: HashMap<u32, oneshot::Sender<Pierce>>,
+}
+
+impl Actor {
+    async fn run(mut self) {
+        let error = loop {
+            let result = tokio::select! {
+                msg = self.server.recv() => match msg {
+                    Ok(msg) => {
+                        self.on_server(msg).await;
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                },
+                command = self.commands.recv() => match command {
+                    Some(command) => self.on_command(command).await,
+                    // Every handle is gone: nobody wants this session anymore.
+                    None => return,
+                },
+                Some(req) = self.internal_rx.recv() => self.server.send(&req).await,
+                Some(handshake) = self.handshakes.recv() => {
+                    self.on_handshake(handshake).await;
+                    Ok(())
+                }
+            };
+            if let Err(error) = result {
+                break error;
+            }
+        };
+        debug!(%error, "session ended");
+        let _ = self.events.send(SessionEvent::Closed(error)).await;
+    }
+
+    async fn emit(&self, event: SessionEvent) {
+        // A dropped receiver just means nobody listens; keep serving handles.
+        let _ = self.events.send(event).await;
+    }
+
+    async fn on_server(&mut self, msg: ServerResponse) {
+        match msg {
+            ServerResponse::PeerAddress {
+                ref username,
+                ip,
+                port,
+                ..
+            } => {
+                let Some(waiters) = self.address_waiters.remove(username) else {
+                    return self.emit(SessionEvent::Server(msg)).await;
+                };
+                // 0.0.0.0 means offline. A real address with port 0 is an
+                // online user without a listening port (yet): they can still
+                // reach us, so it's not reported as offline.
+                let addr = (!ip.is_unspecified())
+                    .then(|| SocketAddr::from((ip, u16::try_from(port).unwrap_or(0))));
+                for waiter in waiters {
+                    let _ = waiter.send(addr);
+                }
+            }
+            ServerResponse::ConnectToPeer {
+                username,
+                kind,
+                ip,
+                port,
+                token,
+                ..
+            } => self.answer_indirect(username, kind, ip, port, token),
+            ServerResponse::CantConnectToPeer { token } => {
+                if let Some(waiter) = self.pending_pierce.remove(&token) {
+                    let _ = waiter.send(Pierce::Refused);
+                }
+            }
+            other => self.emit(SessionEvent::Server(other)).await,
+        }
+    }
+
+    /// A peer that can't accept connections asks us to connect to it.
+    fn answer_indirect(
+        &self,
+        username: String,
+        kind: ConnectionType,
+        ip: Ipv4Addr,
+        port: u32,
+        token: u32,
+    ) {
+        let events = self.events.clone();
+        let internal = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let addr = SocketAddr::from((ip, u16::try_from(port).unwrap_or(0)));
+            match peer::pierce_firewall(addr, token).await {
+                Ok(stream) => {
+                    let peer = IncomingPeer {
+                        username,
+                        kind,
+                        token,
+                        addr,
+                        stream,
+                    };
+                    let _ = events.send(SessionEvent::Peer(peer)).await;
+                }
+                Err(error) => {
+                    debug!(peer = username, %addr, %error, "could not answer indirect connection request");
+                    let _ = internal.send(ServerRequest::CantConnectToPeer { token, username });
+                }
+            }
+        });
+    }
+
+    async fn on_command(&mut self, command: Command) -> Result<(), ServerError> {
+        match command {
+            Command::Send(req) => self.server.send(&req).await,
+            Command::PeerAddress { username, reply } => {
+                let waiters = self.address_waiters.entry(username.clone()).or_default();
+                waiters.retain(|w| !w.is_closed());
+                let ask = waiters.is_empty();
+                waiters.push(reply);
+                if ask {
+                    self.server
+                        .send(&ServerRequest::GetPeerAddress { username })
+                        .await?;
+                }
+                Ok(())
+            }
+            Command::ConnectIndirect {
+                token,
+                username,
+                kind,
+                reply,
+            } => {
+                // Forget requests whose caller already gave up.
+                self.pending_pierce.retain(|_, w| !w.is_closed());
+                self.pending_pierce.insert(token, reply);
+                self.server
+                    .send(&ServerRequest::ConnectToPeer {
+                        token,
+                        username,
+                        kind,
+                    })
+                    .await
+            }
+        }
+    }
+
+    async fn on_handshake(&mut self, handshake: Handshake) {
+        let Handshake { init, stream, addr } = handshake;
+        match init {
+            PeerInit::PierceFirewall { token } => {
+                if let Some(waiter) = self.pending_pierce.remove(&token) {
+                    if waiter.send(Pierce::Connected(stream)).is_err() {
+                        debug!(
+                            token,
+                            "indirect connection arrived after the direct one won"
+                        );
+                    }
+                } else {
+                    debug!(token, %addr, "ignoring PierceFirewall with unknown token");
+                }
+            }
+            PeerInit::PeerInit {
+                username,
+                kind,
+                token,
+            } => {
+                let peer = IncomingPeer {
+                    username,
+                    kind,
+                    token,
+                    addr,
+                    stream,
+                };
+                self.emit(SessionEvent::Peer(peer)).await;
+            }
+        }
+    }
+}
