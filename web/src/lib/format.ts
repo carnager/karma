@@ -79,16 +79,21 @@ export interface Quality {
   lossless: boolean;
   /** Lowest bitrate among lossy files, for filtering. */
   bitrate: number | null;
-  /** Lowest sample rate (Hz) among lossless files, for filtering. */
+  /** Sample rate (Hz) of the lossless files, if they all report the same. */
   sampleRate: number | null;
-  /** Lowest bit depth among lossless files, for filtering. */
+  /** Bit depth of the lossless files, if they all report the same. */
   bitDepth: number | null;
 }
 
-/** The lowest known value, or null if no file reports it. */
-function lowest(values: (number | null | undefined)[]): number | null {
-  const known = values.filter((v): v is number => v != null && v > 0);
-  return known.length ? Math.min(...known) : null;
+/** The value all files report, or null if none do or they differ. */
+function uniform(values: (number | null | undefined)[]): number | null {
+  const known = new Set(values.filter((v): v is number => v != null && v > 0));
+  return known.size === 1 ? [...known][0]! : null;
+}
+
+/** "44.1 kHz", "96 kHz". */
+export function sampleRateLabel(hz: number): string {
+  return `${trimRate(hz)} kHz`;
 }
 
 /** A short quality label for a set of files, e.g. "FLAC 24/96" or "MP3 320". */
@@ -108,8 +113,8 @@ export function quality(files: File[]): Quality | null {
       label: format + detail,
       lossless: true,
       bitrate: null,
-      sampleRate: lowest(ofFormat.map((f) => f.sample_rate)),
-      bitDepth: lowest(ofFormat.map((f) => f.bit_depth)),
+      sampleRate: uniform(ofFormat.map((f) => f.sample_rate)),
+      bitDepth: uniform(ofFormat.map((f) => f.bit_depth)),
     };
   }
   const rates = ofFormat.map((f) => f.bitrate).filter((b): b is number => b != null && b > 0);

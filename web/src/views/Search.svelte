@@ -1,7 +1,8 @@
 <script lang="ts">
   import FolderCard from "../components/FolderCard.svelte";
   import Icon from "../components/Icon.svelte";
-  import { resultFolders, sortFolders, type Sort } from "../lib/group";
+  import { sampleRateLabel } from "../lib/format";
+  import { resultFolders, sortFolders, type ResultFolder, type Sort } from "../lib/group";
   import { karma } from "../lib/store.svelte";
 
   let { searchId }: { searchId: number | null } = $props();
@@ -13,8 +14,8 @@
   let filter = $state("");
   let format = $state<"all" | "lossless" | "lossy">("all");
   let minBitrate = $state(0);
-  let minSampleRate = $state(0);
-  let minBitDepth = $state(0);
+  let sampleRate = $state(0);
+  let bitDepth = $state(0);
   let freeOnly = $state(false);
   let sort = $state<Sort>("best");
   let shown = $state(PAGE);
@@ -35,8 +36,8 @@
     void filter;
     void format;
     void minBitrate;
-    void minSampleRate;
-    void minBitDepth;
+    void sampleRate;
+    void bitDepth;
     void freeOnly;
     void sort;
     shown = PAGE;
@@ -44,27 +45,48 @@
 
   const folders = $derived(resultFolders(current ? (karma.results.get(current.id) ?? []) : []));
 
-  const filtered = $derived.by(() => {
-    const words = filter.toLowerCase().split(/\s+/).filter(Boolean);
-    const matching = folders.filter((f) => {
-      if (freeOnly && !f.slotFree) return false;
-      if (format === "lossless" && !f.quality?.lossless) return false;
-      if (format === "lossy" && (!f.quality || f.quality.lossless)) return false;
-      // Quality filters belong to one kind of format each, and only show
-      // with that format selected. Unknown values don't pass.
-      if (format === "lossy" && minBitrate && (f.quality?.bitrate ?? 0) < minBitrate) return false;
-      if (format === "lossless") {
-        if (minSampleRate && (f.quality?.sampleRate ?? 0) < minSampleRate) return false;
-        if (minBitDepth && (f.quality?.bitDepth ?? 0) < minBitDepth) return false;
-      }
-      if (words.length) {
-        const haystack = `${f.username} ${f.path} ${f.files.map((x) => x.path).join(" ")}`.toLowerCase();
-        if (!words.every((w) => haystack.includes(w))) return false;
-      }
-      return true;
-    });
-    return sortFolders(matching, sort);
-  });
+  type Except = "sampleRate" | "bitDepth" | null;
+
+  /** Whether a folder passes every filter, optionally ignoring one. */
+  function passes(f: ResultFolder, words: string[], except: Except = null): boolean {
+    if (freeOnly && !f.slotFree) return false;
+    if (format === "lossless" && !f.quality?.lossless) return false;
+    if (format === "lossy" && (!f.quality || f.quality.lossless)) return false;
+    // Quality filters belong to one kind of format each, and only show with
+    // that format selected. Unknown or mixed values don't match.
+    if (format === "lossy" && minBitrate && (f.quality?.bitrate ?? 0) < minBitrate) return false;
+    if (format === "lossless") {
+      if (except !== "sampleRate" && sampleRate && f.quality?.sampleRate !== sampleRate) return false;
+      if (except !== "bitDepth" && bitDepth && f.quality?.bitDepth !== bitDepth) return false;
+    }
+    if (words.length) {
+      const haystack = `${f.username} ${f.path} ${f.files.map((x) => x.path).join(" ")}`.toLowerCase();
+      if (!words.every((w) => haystack.includes(w))) return false;
+    }
+    return true;
+  }
+
+  const words = $derived(filter.toLowerCase().split(/\s+/).filter(Boolean));
+
+  const filtered = $derived(sortFolders(folders.filter((f) => passes(f, words)), sort));
+
+  /**
+   * The values present in the results, with how many folders each would
+   * show given the other filters. A chosen value stays listed even at zero.
+   */
+  function options(key: "sampleRate" | "bitDepth", chosen: number): [number, number][] {
+    const counts = new Map<number, number>();
+    for (const f of folders) {
+      const value = f.quality?.[key];
+      if (value == null || !passes(f, words, key)) continue;
+      counts.set(value, (counts.get(value) ?? 0) + 1);
+    }
+    if (chosen && !counts.has(chosen)) counts.set(chosen, 0);
+    return [...counts.entries()].sort((a, b) => a[0] - b[0]);
+  }
+
+  const sampleRates = $derived(format === "lossless" ? options("sampleRate", sampleRate) : []);
+  const bitDepths = $derived(format === "lossless" ? options("bitDepth", bitDepth) : []);
 
   const users = $derived(new Set(filtered.map((f) => f.username)).size);
 
@@ -159,19 +181,17 @@
           <option value={320}>320 kbps</option>
         </select>
       {:else if format === "lossless"}
-        <select class="input w-auto" aria-label="Minimum sample rate" bind:value={minSampleRate}>
+        <select class="input w-auto" aria-label="Sample rate" bind:value={sampleRate}>
           <option value={0}>Any sample rate</option>
-          <option value={44100}>44.1+ kHz</option>
-          <option value={48000}>48+ kHz</option>
-          <option value={88200}>88.2+ kHz</option>
-          <option value={96000}>96+ kHz</option>
-          <option value={176400}>176.4+ kHz</option>
-          <option value={192000}>192 kHz</option>
+          {#each sampleRates as [hz, count] (hz)}
+            <option value={hz}>{sampleRateLabel(hz)} ({count})</option>
+          {/each}
         </select>
-        <select class="input w-auto" aria-label="Minimum bit depth" bind:value={minBitDepth}>
+        <select class="input w-auto" aria-label="Bit depth" bind:value={bitDepth}>
           <option value={0}>Any bit depth</option>
-          <option value={16}>16+ bit</option>
-          <option value={24}>24 bit</option>
+          {#each bitDepths as [bits, count] (bits)}
+            <option value={bits}>{bits}-bit ({count})</option>
+          {/each}
         </select>
       {/if}
       <label class="flex h-8 cursor-pointer items-center gap-2 rounded-md border border-line bg-surface px-2.5 text-[13px]">
