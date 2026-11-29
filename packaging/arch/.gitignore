@@ -1,0 +1,7 @@
+# makepkg working files
+/karma/
+/src/
+/pkg/
+*.pkg.tar.zst
+*.pkg.tar.zst.sig
+*.log

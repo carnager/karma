@@ -1,0 +1,61 @@
+# Maintainer: Rasmus Steinke <rasi@xssn.at>
+#
+# karmad, the Soulseek daemon, with its web UI built in: one binary, served
+# on http://127.0.0.1:5030. KARMA_SRC builds from another clone.
+pkgname=karma-git
+pkgver=r0.g0000000
+pkgrel=1
+pkgdesc='Soulseek client: a daemon with an HTTP/WebSocket API and a web UI'
+arch=(x86_64 aarch64)
+url='https://github.com/carnager/karma'
+license=(GPL-3.0-or-later)
+depends=(gcc-libs glibc)
+makedepends=(cargo git nodejs npm)
+provides=(karma)
+conflicts=(karma)
+install=karma.install
+source=("karma::git+${KARMA_SRC:-https://github.com/carnager/karma.git}"
+        karmad.service)
+sha256sums=('SKIP'
+            '34406b7bc8c1555a2cf38c65356456f21902c4e0fc7b071cae881ac065e1a413')
+# makepkg's LTO turns the bundled SQLite (C) into GCC bytecode that rustc's
+# linker can't read.
+options=(!lto)
+
+pkgver() {
+  cd karma
+  printf 'r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+  cd karma
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+  cd web
+  npm ci --no-audit --no-fund
+}
+
+build() {
+  cd karma/web
+  # The UI first: karmad embeds web/dist when it compiles.
+  npm run build
+  cd ..
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  cargo build --frozen --release -p karmad
+}
+
+check() {
+  cd karma
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  cargo test --frozen --release --workspace
+}
+
+package() {
+  cd karma
+  install -Dm755 target/release/karmad "$pkgdir/usr/bin/karmad"
+  install -Dm644 "$srcdir/karmad.service" "$pkgdir/usr/lib/systemd/user/karmad.service"
+  install -Dm644 crates/karma-config/config.example.toml \
+    "$pkgdir/usr/share/doc/$pkgname/config.example.toml"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

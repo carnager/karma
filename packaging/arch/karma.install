@@ -1,0 +1,23 @@
+post_install() {
+  cat <<'MESSAGE'
+==> karmad needs a config with your Soulseek account before it starts:
+
+  mkdir -p ~/.config/karma
+  install -m600 /usr/share/doc/karma-git/config.example.toml ~/.config/karma/config.toml
+  $EDITOR ~/.config/karma/config.toml
+
+Then run it as a user service and open the web UI with the login link:
+
+  systemctl --user enable --now karmad
+  karmad token --url
+
+Forward the listen port (2234 by default, TCP) in your router, or peers
+behind firewalls can't reach you.
+MESSAGE
+}
+
+post_upgrade() {
+  cat <<'MESSAGE'
+==> Restart karmad to run the new version: systemctl --user restart karmad
+MESSAGE
+}

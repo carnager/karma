@@ -30,6 +30,20 @@ Planned:
 The native client builds on `karma-client`, so it never speaks Soulseek
 itself and can run on a different machine than the daemon.
 
+## Install on Arch
+
+`packaging/arch` holds the recipe for `karma-git`: `makepkg -si` there
+builds and installs it. It installs `karmad` with the web UI built in and
+a systemd user unit:
+
+```sh
+mkdir -p ~/.config/karma
+install -m600 /usr/share/doc/karma-git/config.example.toml ~/.config/karma/config.toml
+$EDITOR ~/.config/karma/config.toml
+systemctl --user enable --now karmad
+karmad token --url    # opens the web UI logged in
+```
+
 ## Try it
 
 ```sh
