@@ -13,7 +13,8 @@ crates/
                 connections (direct and firewalled), listener, and the client
                 (one connection per peer, searches, resumable downloads).
   karma-config  The TOML config file.
-  karma-store   Persistent state in SQLite (download queue so far).
+  karma-shares  Share index: scanning shared folders, audio attributes (lofty).
+  karma-store   Persistent state in SQLite: download queue, audio metadata cache.
   karma-api     Types of the daemon's HTTP/WebSocket API, shared with clients.
   karmad        The daemon: stays logged in, keeps the queue, serves the API.
   karma-testkit Test fixtures (a scriptable fake Soulseek server).
@@ -23,7 +24,6 @@ web/            The web UI: Svelte 5 + Tailwind, embedded in karmad.
 Planned:
 
 ```
-  karma-shares      share index (SQLite FTS5), folder watcher, audio metadata
   karma-client      typed async Rust client for the API (used by the native client and CLI)
 ```
 
@@ -79,6 +79,7 @@ is public.
 | `GET /users/{name}/info`, `/picture`, `/shares` | ask a user about themselves, browse their files |
 | `GET/PUT /settings` | download and shared folders; saved to the config file |
 | `GET /directories?path=` | subfolders on the daemon's machine, for picking folders remotely |
+| `GET /shares`, `POST /shares/rescan` | what's shared, scan progress, rescan after adding files |
 | `GET /events` | WebSocket of JSON events: status, downloads, search results |
 
 ```sh
@@ -136,6 +137,7 @@ scripts that generate usernames; use one fixed account.
 4. ~~Downloads: queueing, transfer negotiation, resume, persistent queue,
    limits~~
 5. ~~`karmad` with REST + WebSocket events + OpenAPI, web UI (Search, Transfers, Browse)~~
-6. Sharing: index, uploads, slots, distributed network, UPnP/NAT-PMP
+6. Sharing: ~~index and browsing~~, uploads, answering searches (distributed
+   network), UPnP/NAT-PMP
 7. Chat, rooms, browse, wishlists
 8. Native client on `karma-client`

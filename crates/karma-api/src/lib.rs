@@ -204,7 +204,7 @@ pub struct Settings {
     pub download_directory: String,
     /// Absolute paths of shared folders.
     pub share_directories: Vec<String>,
-    /// Whether the shared folders are offered to the network yet.
+    /// Whether anything is shared.
     pub sharing_active: bool,
 }
 
@@ -214,6 +214,21 @@ pub struct Settings {
 pub struct SettingsUpdate {
     pub download_directory: Option<String>,
     pub share_directories: Option<Vec<String>>,
+}
+
+/// What we share, and whether the shared folders are being scanned.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ShareStatus {
+    pub scanning: bool,
+    /// Files found so far by a running scan.
+    pub scanned_files: u64,
+    /// Folders with files, as of the last finished scan.
+    pub folders: u32,
+    pub files: u32,
+    /// Total bytes.
+    pub size: u64,
+    /// When the last scan finished, Unix time in seconds.
+    pub scanned_at: Option<u64>,
 }
 
 /// The subfolders of a folder on the daemon's machine, for picking
@@ -236,6 +251,8 @@ pub enum Event {
     Status(Status),
     /// The settings changed.
     Settings(Settings),
+    /// A share scan progressed or finished.
+    Shares(ShareStatus),
     /// A download was added or changed.
     Download(Download),
     /// A download was removed from the list.

@@ -19,3 +19,4 @@ export type Removed = Schemas["Removed"];
 export type Settings = Schemas["Settings"];
 export type SettingsUpdate = Schemas["SettingsUpdate"];
 export type DirListing = Schemas["DirListing"];
+export type ShareStatus = Schemas["ShareStatus"];

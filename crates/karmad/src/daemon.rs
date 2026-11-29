@@ -14,7 +14,8 @@ use karma_core::{
     RequestError, SessionConfig,
 };
 use karma_proto::server::ServerResponse;
-use karma_store::{Store, StoreError};
+use karma_shares::{MetadataCache, NoCache, ShareIndex};
+use karma_store::{ShareCache, Store, StoreError};
 use thiserror::Error;
 use tokio::sync::{Notify, broadcast, mpsc};
 use tracing::{info, warn};
@@ -38,6 +39,14 @@ pub struct DaemonConfig {
     pub share_dirs: Vec<PathBuf>,
     /// Where settings changes are saved; `None` keeps them in memory.
     pub config_path: Option<PathBuf>,
+    /// Database for the audio metadata of shared files; `None` reads every
+    /// file on every scan.
+    pub cache_path: Option<PathBuf>,
+}
+
+struct Shares {
+    index: Arc<ShareIndex>,
+    status: api::ShareStatus,
 }
 
 /// The directories, changeable at runtime.
@@ -88,6 +97,8 @@ impl SearchEntry {
 pub struct Daemon {
     config: DaemonConfig,
     paths: Mutex<Paths>,
+    shares: Mutex<Shares>,
+    rescan: Notify,
     store: Mutex<Store>,
     client: Mutex<Option<Client>>,
     connection: Mutex<(api::Connection, Option<u16>)>,
@@ -134,6 +145,11 @@ impl Daemon {
         Arc::new(Self {
             config,
             paths: Mutex::new(paths),
+            shares: Mutex::new(Shares {
+                index: Arc::new(ShareIndex::empty()),
+                status: api::ShareStatus::default(),
+            }),
+            rescan: Notify::new(),
             store: Mutex::new(store),
             client: Mutex::new(None),
             connection: Mutex::new((api::Connection::Connecting, None)),
@@ -144,8 +160,11 @@ impl Daemon {
         })
     }
 
-    /// Starts connecting, and keeps reconnecting, in the background.
+    /// Starts connecting (and keeps reconnecting) and scanning the shared
+    /// folders in the background.
     pub fn spawn(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        self.rescan.notify_one();
+        tokio::spawn(Arc::clone(self).scan_shares());
         tokio::spawn(Arc::clone(self).run())
     }
 
@@ -355,7 +374,7 @@ impl Daemon {
                 .iter()
                 .map(|d| d.display().to_string())
                 .collect(),
-            sharing_active: false,
+            sharing_active: !paths.shares.is_empty(),
         }
     }
 
@@ -394,6 +413,9 @@ impl Daemon {
                 paths.download = dir;
             }
             if let Some(dirs) = shares {
+                if dirs != paths.shares {
+                    self.rescan.notify_one();
+                }
                 paths.shares = dirs;
             }
         }
@@ -404,6 +426,84 @@ impl Daemon {
 
     pub fn list_directories(&self, path: Option<&str>) -> Result<api::DirListing, DaemonError> {
         settings::list(path)
+    }
+
+    // --- shares ---
+
+    #[must_use]
+    pub fn share_status(&self) -> api::ShareStatus {
+        lock(&self.shares).status.clone()
+    }
+
+    /// Scans the shared folders again (after files changed on disk).
+    pub fn rescan_shares(&self) {
+        self.rescan.notify_one();
+    }
+
+    /// Scans whenever asked to, one scan at a time. A request during a scan
+    /// runs another one after it.
+    async fn scan_shares(self: Arc<Self>) {
+        loop {
+            self.rescan.notified().await;
+            let dirs = lock(&self.paths).shares.clone();
+            self.update_shares(|s| {
+                s.scanning = true;
+                s.scanned_files = 0;
+            });
+            let started = Instant::now();
+            let daemon = Arc::clone(&self);
+            let cache_path = self.config.cache_path.clone();
+            let scanned = tokio::task::spawn_blocking(move || {
+                let mut cache: Box<dyn MetadataCache> =
+                    match cache_path.map(|p| ShareCache::open(&p)) {
+                        Some(Ok(cache)) => Box::new(cache),
+                        Some(Err(error)) => {
+                            warn!(%error, "no metadata cache; reading every file");
+                            Box::new(NoCache)
+                        }
+                        None => Box::new(NoCache),
+                    };
+                ShareIndex::scan(&dirs, cache.as_mut(), |n| {
+                    daemon.update_shares(|s| s.scanned_files = n as u64);
+                })
+            })
+            .await;
+            let index = match scanned {
+                Ok(index) => Arc::new(index),
+                Err(error) => {
+                    warn!(%error, "share scan failed");
+                    self.update_shares(|s| s.scanning = false);
+                    continue;
+                }
+            };
+            info!(
+                folders = index.folder_count(),
+                files = index.file_count(),
+                secs = started.elapsed().as_secs_f32(),
+                "shares scanned"
+            );
+            lock(&self.shares).index = Arc::clone(&index);
+            self.update_shares(|s| {
+                s.scanning = false;
+                s.scanned_files = u64::from(index.file_count());
+                s.folders = index.folder_count();
+                s.files = index.file_count();
+                s.size = index.size();
+                s.scanned_at = Some(unix_now());
+            });
+            if let Some(client) = lock(&self.client).clone() {
+                let _ = client.set_shares(index);
+            }
+        }
+    }
+
+    fn update_shares(&self, change: impl FnOnce(&mut api::ShareStatus)) {
+        let status = {
+            let mut shares = lock(&self.shares);
+            change(&mut shares.status);
+            shares.status.clone()
+        };
+        self.publish(api::Event::Shares(status));
     }
 
     // --- users ---
@@ -457,6 +557,8 @@ impl Daemon {
                     );
                     let port = client.session().listen_port();
                     *lock(&self.client) = Some(client.clone());
+                    let shares = Arc::clone(&lock(&self.shares).index);
+                    let _ = client.set_shares(shares);
                     self.set_connection(api::Connection::Connected, Some(port));
                     self.restore_downloads(&client);
                     let ended = self.pump(events).await;

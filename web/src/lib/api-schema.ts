@@ -186,6 +186,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/shares": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** What we share, and how a running scan is getting on. */
+        get: operations["share_status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/shares/rescan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Scan the shared folders again, e.g. after adding music. Progress arrives
+         *     as `shares` events.
+         */
+        post: operations["rescan_shares"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/status": {
         parameters: {
             query?: never;
@@ -353,6 +390,9 @@ export interface components {
         }) | (components["schemas"]["Settings"] & {
             /** @enum {string} */
             type: "settings";
+        }) | (components["schemas"]["ShareStatus"] & {
+            /** @enum {string} */
+            type: "shares";
         }) | (components["schemas"]["Download"] & {
             /** @enum {string} */
             type: "download";
@@ -463,7 +503,7 @@ export interface components {
             download_directory: string;
             /** @description Absolute paths of shared folders. */
             share_directories: string[];
-            /** @description Whether the shared folders are offered to the network yet. */
+            /** @description Whether anything is shared. */
             sharing_active: boolean;
         };
         /**
@@ -473,6 +513,32 @@ export interface components {
         SettingsUpdate: {
             download_directory?: string | null;
             share_directories?: string[] | null;
+        };
+        /** @description What we share, and whether the shared folders are being scanned. */
+        ShareStatus: {
+            /** Format: int32 */
+            files: number;
+            /**
+             * Format: int32
+             * @description Folders with files, as of the last finished scan.
+             */
+            folders: number;
+            /**
+             * Format: int64
+             * @description When the last scan finished, Unix time in seconds.
+             */
+            scanned_at?: number | null;
+            /**
+             * Format: int64
+             * @description Files found so far by a running scan.
+             */
+            scanned_files: number;
+            scanning: boolean;
+            /**
+             * Format: int64
+             * @description Total bytes.
+             */
+            size: number;
         };
         /** @description A user's complete share listing. */
         Shares: {
@@ -901,6 +967,42 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiError"];
                 };
+            };
+        };
+    };
+    share_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ShareStatus"];
+                };
+            };
+        };
+    };
+    rescan_shares: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

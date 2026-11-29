@@ -21,6 +21,8 @@ pub mod code {
     pub const FILE_SEARCH_RESPONSE: u32 = 9;
     pub const USER_INFO_REQUEST: u32 = 15;
     pub const USER_INFO_RESPONSE: u32 = 16;
+    pub const FOLDER_CONTENTS_REQUEST: u32 = 36;
+    pub const FOLDER_CONTENTS_RESPONSE: u32 = 37;
     pub const TRANSFER_REQUEST: u32 = 40;
     pub const TRANSFER_RESPONSE: u32 = 41;
     pub const QUEUE_UPLOAD: u32 = 43;
@@ -201,6 +203,16 @@ pub enum PeerMessage {
     FileSearchResponse(SearchResponse),
     UserInfoRequest,
     UserInfoResponse(UserInfo),
+    /// Ask for one folder (and its subfolders) instead of the whole share.
+    FolderContentsRequest {
+        token: u32,
+        folder: String,
+    },
+    FolderContentsResponse {
+        token: u32,
+        folder: String,
+        folders: Vec<SharedFolder>,
+    },
     /// The sender is ready to upload `path` to us (or, legacy, wants it).
     TransferRequest {
         direction: TransferDirection,
@@ -262,6 +274,8 @@ impl PeerMessage {
             Self::FileSearchResponse(_) => code::FILE_SEARCH_RESPONSE,
             Self::UserInfoRequest => code::USER_INFO_REQUEST,
             Self::UserInfoResponse(_) => code::USER_INFO_RESPONSE,
+            Self::FolderContentsRequest { .. } => code::FOLDER_CONTENTS_REQUEST,
+            Self::FolderContentsResponse { .. } => code::FOLDER_CONTENTS_RESPONSE,
             Self::TransferRequest { .. } => code::TRANSFER_REQUEST,
             Self::TransferResponse { .. } => code::TRANSFER_RESPONSE,
             Self::QueueUpload { .. } => code::QUEUE_UPLOAD,
@@ -310,6 +324,20 @@ impl PeerMessage {
                 if let Some(permission) = info.upload_permission {
                     w.u32(permission);
                 }
+            }
+            Self::FolderContentsRequest { token, folder } => {
+                w.u32(*token).string(folder);
+            }
+            Self::FolderContentsResponse {
+                token,
+                folder,
+                folders,
+            } => {
+                let mut body = Writer::new();
+                body.u32(*token)
+                    .string(folder)
+                    .list(folders, |w, f| f.write(w));
+                w.raw(&deflate(&body.finish()));
             }
             Self::TransferRequest {
                 direction,
@@ -401,6 +429,22 @@ impl PeerMessage {
                 })
             }
             code::USER_INFO_REQUEST => Self::UserInfoRequest,
+            code::FOLDER_CONTENTS_REQUEST => {
+                let r = &mut Reader::new(payload);
+                Self::FolderContentsRequest {
+                    token: r.u32()?,
+                    folder: r.string()?,
+                }
+            }
+            code::FOLDER_CONTENTS_RESPONSE => {
+                let data = inflate(payload, MAX_INFLATED)?;
+                let r = &mut Reader::new(&data);
+                Self::FolderContentsResponse {
+                    token: r.u32()?,
+                    folder: r.string()?,
+                    folders: r.list(SharedFolder::read)?,
+                }
+            }
             code::TRANSFER_REQUEST => {
                 let r = &mut Reader::new(payload);
                 let direction = TransferDirection::from(r.u32()?);
@@ -656,6 +700,26 @@ mod tests {
             PeerMessage::UploadDenied {
                 path,
                 reason: "File not shared.".into(),
+            },
+        ] {
+            assert_eq!(round_trip(&msg), msg);
+        }
+    }
+
+    #[test]
+    fn folder_contents_round_trip() {
+        for msg in [
+            PeerMessage::FolderContentsRequest {
+                token: 3,
+                folder: "Music\\Album".into(),
+            },
+            PeerMessage::FolderContentsResponse {
+                token: 3,
+                folder: "Music\\Album".into(),
+                folders: vec![SharedFolder {
+                    path: "Music\\Album".into(),
+                    files: vec![flac("01.flac")],
+                }],
             },
         ] {
             assert_eq!(round_trip(&msg), msg);

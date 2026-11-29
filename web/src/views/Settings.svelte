@@ -1,6 +1,7 @@
 <script lang="ts">
   import FolderPicker from "../components/FolderPicker.svelte";
   import Icon from "../components/Icon.svelte";
+  import { bytes } from "../lib/format";
   import { karma } from "../lib/store.svelte";
   import type { SettingsUpdate } from "../lib/types";
 
@@ -88,10 +89,22 @@
           <Icon name="plus" size={14} />Choose folders…
         </button>
       </div>
-      {#if !settings.sharing_active}
-        <p class="mt-3 rounded-md bg-warn-soft px-3 py-2 text-[13px] text-warn">
-          Karma doesn't share files yet. These folders are saved and will be shared once sharing is built.
-        </p>
+      {#if settings.sharing_active && karma.shares}
+        {@const s = karma.shares}
+        <div class="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md bg-surface-2/60 px-3 py-2 text-[13px]">
+          {#if s.scanning}
+            <span class="size-3.5 animate-spin rounded-full border-2 border-line border-t-accent"></span>
+            <span class="num">Scanning… {s.scanned_files.toLocaleString()} files so far</span>
+          {:else}
+            <span class="num">
+              Sharing <strong class="font-medium">{s.files.toLocaleString()}</strong> files in
+              {s.folders.toLocaleString()} folders · {bytes(s.size)}
+            </span>
+          {/if}
+          <button class="btn-ghost ml-auto h-7 px-2" disabled={s.scanning} onclick={() => karma.rescanShares()}>
+            <Icon name="retry" size={14} />Rescan
+          </button>
+        </div>
       {/if}
       {#if settings.share_directories.length === 0}
         <p class="mt-3 text-[13px] text-muted">No shared folders.</p>

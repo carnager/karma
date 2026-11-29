@@ -11,6 +11,7 @@ karma-api.workspace = true
 karma-config.workspace = true
 karma-core.workspace = true
 karma-proto.workspace = true
+karma-shares.workspace = true
 karma-store.workspace = true
 axum.workspace = true
 futures-util.workspace = true

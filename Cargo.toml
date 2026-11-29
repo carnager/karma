@@ -13,6 +13,7 @@ karma-api = { path = "crates/karma-api" }
 karma-config = { path = "crates/karma-config" }
 karma-core = { path = "crates/karma-core" }
 karma-proto = { path = "crates/karma-proto" }
+karma-shares = { path = "crates/karma-shares" }
 karma-store = { path = "crates/karma-store" }
 karma-testkit = { path = "crates/karma-testkit" }
 
@@ -21,6 +22,7 @@ bytes = "1.12"
 flate2 = "1"
 getrandom = "0.4"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+lofty = "0.25"
 md-5 = "0.11"
 rust-embed = { version = "8.14", features = ["include-exclude"] }
 mime_guess = "2"

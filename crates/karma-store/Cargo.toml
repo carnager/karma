@@ -8,6 +8,9 @@ rust-version.workspace = true
 
 [dependencies]
 karma-core.workspace = true
+karma-proto.workspace = true
+karma-shares.workspace = true
+tracing.workspace = true
 rusqlite.workspace = true
 thiserror.workspace = true
 

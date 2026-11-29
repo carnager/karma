@@ -38,6 +38,7 @@ fn config(server: SocketAddr, download_dir: &std::path::Path) -> DaemonConfig {
         download_dir: download_dir.to_owned(),
         share_dirs: Vec::new(),
         config_path: None,
+        cache_path: None,
     }
 }
 
@@ -674,4 +675,66 @@ async fn lists_directories() {
     assert_eq!(listing["directories"], json!(["Music"]));
     let (status, _) = authed(&h.router, "GET", "/api/v1/directories?path=relative", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+async fn wait_scanned(router: &Router, files: u64) -> Value {
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let (_, status) = authed(router, "GET", "/api/v1/shares", None).await;
+            if status["scanning"] == false && status["files"] == files {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("shares never reached {files} files"))
+}
+
+#[tokio::test]
+async fn scans_shares_and_tells_the_server() {
+    let mut server = FakeServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let music = dir.path().join("Music");
+    for f in ["A/1.mp3", "A/2.mp3", "B/3.flac"] {
+        let path = music.join(f);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"12345").unwrap();
+    }
+    let mut config = config(server.addr, &dir.path().join("dl"));
+    config.share_dirs = vec![music.clone()];
+    let daemon = Daemon::new(config, Store::open_in_memory().unwrap());
+    daemon.spawn();
+    let router = api::router(daemon.clone(), TOKEN);
+
+    let status = wait_scanned(&router, 3).await;
+    assert_eq!(status["folders"], 2);
+    assert_eq!(status["size"], 15);
+    assert!(status["scanned_at"].is_u64());
+    let counts = loop {
+        let payload = server.expect(code::SHARED_FOLDERS_FILES).await;
+        let r = &mut Reader::new(&payload);
+        let counts = (r.u32().unwrap(), r.u32().unwrap());
+        if counts != (0, 0) {
+            break counts;
+        }
+    };
+    assert_eq!(counts, (2, 3));
+
+    // Sharing just one folder rescans.
+    let (status, _) = authed(
+        &router,
+        "PUT",
+        "/api/v1/settings",
+        Some(json!({"share_directories": [music.join("B")]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    wait_scanned(&router, 1).await;
+
+    // A manual rescan sees new files.
+    std::fs::write(music.join("B/4.flac"), b"1").unwrap();
+    let (status, _) = authed(&router, "POST", "/api/v1/shares/rescan", None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    wait_scanned(&router, 2).await;
 }

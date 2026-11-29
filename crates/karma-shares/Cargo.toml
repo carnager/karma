@@ -1,0 +1,18 @@
+[package]
+name = "karma-shares"
+description = "Karma's share index: scanning shared folders, audio metadata, lookups"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+karma-proto.workspace = true
+lofty.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -13,6 +13,7 @@ import type {
   SearchResults,
   Settings,
   SettingsUpdate,
+  ShareStatus,
   Shares,
   Status,
   UserInfo,
@@ -31,6 +32,7 @@ class Karma {
   token = $state<string | null>(loadToken());
   status = $state<Status | null>(null);
   settings = $state<Settings | null>(null);
+  shares = $state<ShareStatus | null>(null);
   socket = $state<SocketState>("closed");
   downloads = new SvelteMap<number, Download>();
   /** Current download speed per transferring download. */
@@ -77,14 +79,16 @@ class Karma {
 
   async refresh(): Promise<void> {
     try {
-      const [status, downloads, searches, settings] = await Promise.all([
+      const [status, downloads, searches, settings, shares] = await Promise.all([
         request<Status>("GET", "/status"),
         request<Download[]>("GET", "/downloads"),
         request<Search[]>("GET", "/searches"),
         request<Settings>("GET", "/settings"),
+        request<ShareStatus>("GET", "/shares"),
       ]);
       this.status = status;
       this.settings = settings;
+      this.shares = shares;
       this.downloads.clear();
       for (const d of downloads) this.downloads.set(d.id, d);
       this.searches = searches;
@@ -138,6 +142,11 @@ class Karma {
       case "settings": {
         const { type: _, ...settings } = event;
         this.settings = settings;
+        break;
+      }
+      case "shares": {
+        const { type: _, ...shares } = event;
+        this.shares = shares;
         break;
       }
       case "download": {
@@ -288,6 +297,14 @@ class Karma {
   /** Saves settings; throws with the daemon's reason if they're refused. */
   async updateSettings(update: SettingsUpdate): Promise<void> {
     this.settings = await request<Settings>("PUT", "/settings", update);
+  }
+
+  async rescanShares(): Promise<void> {
+    try {
+      await request("POST", "/shares/rescan");
+    } catch (e) {
+      this.fail(e);
+    }
   }
 
   listDirectories(path?: string): Promise<DirListing> {

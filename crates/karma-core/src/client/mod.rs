@@ -17,6 +17,7 @@ use futures_util::{SinkExt, StreamExt};
 use karma_proto::peer::{PeerMessage, SearchResponse, SharedFileList, TransferDirection, UserInfo};
 use karma_proto::server::{ServerRequest, ServerResponse};
 use karma_proto::types::{ConnectionType, UserStatus};
+use karma_shares::ShareIndex;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
@@ -192,6 +193,7 @@ enum Command {
         username: String,
         reply: oneshot::Sender<Result<UserInfo, String>>,
     },
+    SetShares(Arc<ShareIndex>),
 }
 
 /// A request to a peer that didn't work out.
@@ -234,6 +236,8 @@ impl Client {
             came_online: HashMap::new(),
             browses: HashMap::new(),
             infos: HashMap::new(),
+            shares: Arc::new(ShareIndex::empty()),
+            listing: Listing::Ready(Arc::new(empty_listing())),
         };
         tokio::spawn(actor.run());
         let client = Self {
@@ -286,6 +290,12 @@ impl Client {
     /// the same file resumes it.
     pub fn cancel_download(&self, id: DownloadId) -> Result<(), SessionClosed> {
         self.command(Command::Cancel { id })
+    }
+
+    /// Replaces what we share: browse requests are answered from it and the
+    /// server learns the new counts.
+    pub fn set_shares(&self, shares: Arc<ShareIndex>) -> Result<(), SessionClosed> {
+        self.command(Command::SetShares(shares))
     }
 
     /// Asks a peer for its complete share listing.
@@ -356,6 +366,11 @@ enum Internal {
     Retry {
         id: DownloadId,
     },
+    /// The compressed share listing for `generation` is ready.
+    ListingReady {
+        generation: u64,
+        payload: Arc<Vec<u8>>,
+    },
     FileTimeout {
         id: DownloadId,
         token: u32,
@@ -421,6 +436,18 @@ struct Actor {
     browses: HashMap<String, Vec<oneshot::Sender<Result<SharedFileList, String>>>>,
     /// Callers waiting for a user's info.
     infos: HashMap<String, Vec<oneshot::Sender<Result<UserInfo, String>>>>,
+    shares: Arc<ShareIndex>,
+    listing: Listing,
+}
+
+/// Our share listing, compressed once per index for every browse.
+enum Listing {
+    /// Being built for `generation`; these users are waiting for it.
+    Building {
+        generation: u64,
+        waiting: Vec<String>,
+    },
+    Ready(Arc<Vec<u8>>),
 }
 
 impl Actor {
@@ -543,6 +570,33 @@ impl Actor {
                     self.send_to(&username, PeerMessage::SharedFileListRequest);
                 }
             }
+            Command::SetShares(shares) => {
+                let _ = self.session.send(ServerRequest::SharedFoldersFiles {
+                    folders: shares.folder_count(),
+                    files: shares.file_count(),
+                });
+                self.shares = Arc::clone(&shares);
+                // Requests waiting for the old listing get the new one.
+                let (generation, waiting) = match &mut self.listing {
+                    Listing::Building {
+                        generation,
+                        waiting,
+                    } => (*generation + 1, std::mem::take(waiting)),
+                    Listing::Ready(_) => (0, Vec::new()),
+                };
+                self.listing = Listing::Building {
+                    generation,
+                    waiting,
+                };
+                let internal = self.internal_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let payload = Arc::new(listing_payload(&shares));
+                    let _ = internal.send(Internal::ListingReady {
+                        generation,
+                        payload,
+                    });
+                });
+            }
             Command::UserInfo { username, reply } => {
                 if add_waiter(&mut self.infos, &username, reply) {
                     self.send_to(&username, PeerMessage::UserInfoRequest);
@@ -664,6 +718,23 @@ impl Actor {
                 if unreachable {
                     self.set_state(id, DownloadState::Waiting).await;
                     self.queue_changed = true;
+                }
+            }
+            Internal::ListingReady {
+                generation,
+                payload,
+            } => {
+                let current = matches!(&self.listing, Listing::Building { generation: g, .. } if *g == generation);
+                if !current {
+                    return; // the shares changed again meanwhile
+                }
+                let Listing::Building { waiting, .. } =
+                    std::mem::replace(&mut self.listing, Listing::Ready(Arc::clone(&payload)))
+                else {
+                    unreachable!("checked above");
+                };
+                for username in waiting {
+                    self.send_to(&username, encoded_listing(&payload));
                 }
             }
             Internal::FileTimeout { id, token } => {
@@ -820,9 +891,21 @@ impl Actor {
                 };
                 self.send_to(&username, PeerMessage::UserInfoResponse(info));
             }
-            PeerMessage::SharedFileListRequest => {
-                let list = SharedFileList::default();
-                self.send_to(&username, PeerMessage::SharedFileListResponse(list));
+            PeerMessage::SharedFileListRequest => match &mut self.listing {
+                Listing::Ready(payload) => {
+                    let message = encoded_listing(payload);
+                    self.send_to(&username, message);
+                }
+                Listing::Building { waiting, .. } => waiting.push(username),
+            },
+            PeerMessage::FolderContentsRequest { token, folder } => {
+                let folders = self.shares.folder_tree(&folder);
+                let reply = PeerMessage::FolderContentsResponse {
+                    token,
+                    folder,
+                    folders,
+                };
+                self.send_to(&username, reply);
             }
             PeerMessage::SharedFileListResponse(list) => {
                 answer_all(&mut self.browses, &username, &Ok(list));
@@ -1141,6 +1224,25 @@ impl Actor {
             self.set_state(id, DownloadState::Queued { place: None })
                 .await;
         }
+    }
+}
+
+/// The compressed payload of a `SharedFileListResponse` for `shares`.
+fn listing_payload(shares: &ShareIndex) -> Vec<u8> {
+    let frame = PeerMessage::SharedFileListResponse(shares.listing()).to_frame();
+    // Drop the length prefix and code; the codec adds them again.
+    frame[8..].to_vec()
+}
+
+fn empty_listing() -> Vec<u8> {
+    listing_payload(&ShareIndex::empty())
+}
+
+/// A ready-made share listing: an already encoded message body.
+fn encoded_listing(payload: &Arc<Vec<u8>>) -> PeerMessage {
+    PeerMessage::Unknown {
+        code: karma_proto::peer::code::SHARED_FILE_LIST_RESPONSE,
+        payload: payload.as_ref().clone(),
     }
 }
 

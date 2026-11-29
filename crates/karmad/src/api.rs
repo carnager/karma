@@ -11,8 +11,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use karma_api::{
     ApiError, Connection, DirListing, Download, DownloadState, Event, File, Folder, NewDownloads,
-    NewSearch, Removed, Search, SearchResult, SearchResults, Settings, SettingsUpdate, Shares,
-    Status, UserInfo,
+    NewSearch, Removed, Search, SearchResult, SearchResults, Settings, SettingsUpdate, ShareStatus,
+    Shares, Status, UserInfo,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -53,6 +53,8 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
         .route("/users/{username}/shares", get(user_shares))
         .route("/settings", get(get_settings).put(update_settings))
         .route("/directories", get(list_directories))
+        .route("/shares", get(share_status))
+        .route("/shares/rescan", post(rescan_shares))
         .route("/events", get(events))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
     let api = Router::new()
@@ -89,6 +91,8 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
         get_settings,
         update_settings,
         list_directories,
+        share_status,
+        rescan_shares,
         events
     ),
     components(schemas(
@@ -110,6 +114,7 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
         Settings,
         SettingsUpdate,
         DirListing,
+        ShareStatus,
         ApiError
     )),
     modifiers(&BearerAuth),
@@ -442,6 +447,20 @@ async fn update_settings(
     Json(update): Json<SettingsUpdate>,
 ) -> Result<Json<Settings>, DaemonError> {
     state.daemon.update_settings(&update).map(Json)
+}
+
+/// What we share, and how a running scan is getting on.
+#[utoipa::path(get, path = "/api/v1/shares", responses((status = 200, body = ShareStatus)))]
+async fn share_status(State(state): State<AppState>) -> Json<ShareStatus> {
+    Json(state.daemon.share_status())
+}
+
+/// Scan the shared folders again, e.g. after adding music. Progress arrives
+/// as `shares` events.
+#[utoipa::path(post, path = "/api/v1/shares/rescan", responses((status = 202)))]
+async fn rescan_shares(State(state): State<AppState>) -> StatusCode {
+    state.daemon.rescan_shares();
+    StatusCode::ACCEPTED
 }
 
 #[derive(Deserialize, utoipa::IntoParams)]

@@ -9,11 +9,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, fs};
 
 use karma_core::{DownloadId, DownloadRequest, DownloadState, DownloadUpdate};
+use karma_proto::peer::FileAttributes;
+use karma_shares::{CacheEntry, MetadataCache};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use thiserror::Error;
 
 /// Schema migrations, applied in order; the index is `user_version`.
-const MIGRATIONS: &[&str] = &["CREATE TABLE downloads (
+const MIGRATIONS: &[&str] = &[
+    "CREATE TABLE downloads (
         id          INTEGER PRIMARY KEY,
         username    TEXT NOT NULL,
         path        TEXT NOT NULL,
@@ -27,7 +30,18 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE downloads (
         created_at  INTEGER NOT NULL,
         updated_at  INTEGER NOT NULL
     );
-    CREATE INDEX downloads_state ON downloads (state);"];
+    CREATE INDEX downloads_state ON downloads (state);",
+    "CREATE TABLE share_metadata (
+        path        TEXT PRIMARY KEY,
+        size        INTEGER NOT NULL,
+        mtime       INTEGER NOT NULL,
+        bitrate     INTEGER,
+        duration    INTEGER,
+        vbr         INTEGER,
+        sample_rate INTEGER,
+        bit_depth   INTEGER
+    ) WITHOUT ROWID;",
+];
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -68,43 +82,16 @@ impl Store {
     }
 
     pub fn open(path: &Path) -> Result<Self, StoreError> {
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir).map_err(|source| StoreError::CreateDir {
-                path: dir.to_owned(),
-                source,
-            })?;
-        }
-        Self::init(Connection::open(path)?)
+        Ok(Self {
+            conn: connect(path)?,
+        })
     }
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
-        Self::init(Connection::open_in_memory()?)
+        Ok(Self {
+            conn: migrate(Connection::open_in_memory()?)?,
+        })
     }
-
-    fn init(mut conn: Connection) -> Result<Self, StoreError> {
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        let version = usize::try_from(version).unwrap_or(usize::MAX);
-        if version > MIGRATIONS.len() {
-            return Err(StoreError::TooNew {
-                found: version,
-                known: MIGRATIONS.len(),
-            });
-        }
-        for (i, migration) in MIGRATIONS.iter().enumerate().skip(version) {
-            let tx = conn.transaction()?;
-            tx.execute_batch(migration)?;
-            tx.pragma_update(
-                None,
-                "user_version",
-                i64::try_from(i + 1).unwrap_or(i64::MAX),
-            )?;
-            tx.commit()?;
-        }
-        Ok(Self { conn })
-    }
-
     /// Records a new download and returns its id, to pass to
     /// `Client::download_with_id`.
     pub fn add_download(&self, request: &DownloadRequest) -> Result<DownloadId, StoreError> {
@@ -198,6 +185,131 @@ impl Store {
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map([], read_download)?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+}
+
+/// Opens the database at `path`, creating its folder, and brings the schema
+/// up to date.
+fn connect(path: &Path) -> Result<Connection, StoreError> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|source| StoreError::CreateDir {
+            path: dir.to_owned(),
+            source,
+        })?;
+    }
+    migrate(Connection::open(path)?)
+}
+
+fn migrate(mut conn: Connection) -> Result<Connection, StoreError> {
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let version = usize::try_from(version).unwrap_or(usize::MAX);
+    if version > MIGRATIONS.len() {
+        return Err(StoreError::TooNew {
+            found: version,
+            known: MIGRATIONS.len(),
+        });
+    }
+    for (i, migration) in MIGRATIONS.iter().enumerate().skip(version) {
+        let tx = conn.transaction()?;
+        tx.execute_batch(migration)?;
+        tx.pragma_update(
+            None,
+            "user_version",
+            i64::try_from(i + 1).unwrap_or(i64::MAX),
+        )?;
+        tx.commit()?;
+    }
+    Ok(conn)
+}
+
+/// Audio attributes of shared files, so rescans only read new or changed
+/// files. A separate connection, so a long scan doesn't hold up the store.
+pub struct ShareCache {
+    conn: Connection,
+}
+
+impl ShareCache {
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        Ok(Self {
+            conn: connect(path)?,
+        })
+    }
+
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        Ok(Self {
+            conn: migrate(Connection::open_in_memory()?)?,
+        })
+    }
+
+    fn try_get(
+        &self,
+        path: &Path,
+        size: u64,
+        mtime: i64,
+    ) -> rusqlite::Result<Option<FileAttributes>> {
+        self.conn
+            .query_row(
+                "SELECT bitrate, duration, vbr, sample_rate, bit_depth FROM share_metadata
+                 WHERE path = ?1 AND size = ?2 AND mtime = ?3",
+                params![path.to_string_lossy(), to_i64(size), mtime],
+                |row| {
+                    let u = |i: usize| -> rusqlite::Result<Option<u32>> {
+                        Ok(row
+                            .get::<_, Option<i64>>(i)?
+                            .and_then(|v| u32::try_from(v).ok()))
+                    };
+                    Ok(FileAttributes {
+                        bitrate: u(0)?,
+                        duration: u(1)?,
+                        vbr: row.get::<_, Option<bool>>(2)?,
+                        sample_rate: u(3)?,
+                        bit_depth: u(4)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    fn try_put(&mut self, entries: &[CacheEntry]) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO share_metadata
+                 (path, size, mtime, bitrate, duration, vbr, sample_rate, bit_depth)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for e in entries {
+                let a = &e.attributes;
+                stmt.execute(params![
+                    e.path.to_string_lossy(),
+                    to_i64(e.size),
+                    e.mtime,
+                    a.bitrate,
+                    a.duration,
+                    a.vbr,
+                    a.sample_rate,
+                    a.bit_depth
+                ])?;
+            }
+        }
+        tx.commit()
+    }
+}
+
+impl MetadataCache for ShareCache {
+    fn get(&self, path: &Path, size: u64, mtime: i64) -> Option<FileAttributes> {
+        self.try_get(path, size, mtime).unwrap_or_else(|error| {
+            tracing::warn!(%error, "share cache lookup failed");
+            None
+        })
+    }
+
+    fn put(&mut self, entries: &[CacheEntry]) {
+        if let Err(error) = self.try_put(entries) {
+            tracing::warn!(%error, "could not save share metadata");
+        }
     }
 }
 
@@ -479,6 +591,27 @@ mod tests {
         assert_eq!(removed, [done, failed]);
         let left: Vec<_> = store.downloads().unwrap().iter().map(|d| d.id).collect();
         assert_eq!(left, [waiting]);
+    }
+
+    #[test]
+    fn share_cache_matches_size_and_mtime() {
+        let mut cache = ShareCache::open_in_memory().unwrap();
+        let attrs = FileAttributes {
+            duration: Some(200),
+            sample_rate: Some(44_100),
+            bit_depth: Some(16),
+            ..FileAttributes::default()
+        };
+        let path = PathBuf::from("/music/a.flac");
+        cache.put(&[CacheEntry {
+            path: path.clone(),
+            size: 100,
+            mtime: 7,
+            attributes: attrs,
+        }]);
+        assert_eq!(cache.get(&path, 100, 7), Some(attrs));
+        assert_eq!(cache.get(&path, 101, 7), None, "changed size");
+        assert_eq!(cache.get(&path, 100, 8), None, "changed mtime");
     }
 
     #[test]
