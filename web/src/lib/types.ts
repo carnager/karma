@@ -20,3 +20,5 @@ export type Settings = Schemas["Settings"];
 export type SettingsUpdate = Schemas["SettingsUpdate"];
 export type DirListing = Schemas["DirListing"];
 export type ShareStatus = Schemas["ShareStatus"];
+export type Upload = Schemas["Upload"];
+export type UploadState = Schemas["UploadState"];

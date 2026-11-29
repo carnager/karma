@@ -6,6 +6,9 @@
 //! [`ClientEvent`].
 
 pub mod download;
+pub mod uploads;
+
+pub use uploads::{UploadId, UploadState, UploadUpdate};
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -42,7 +45,7 @@ pub const BROWSE_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a peer gets to answer a user info request.
 pub const USER_INFO_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Reason we give peers that ask us for files; we don't share any yet.
+/// Reason we give peers that ask for files we don't share.
 const NOT_SHARED: &str = "File not shared.";
 
 /// Limits that keep the client within its means.
@@ -60,6 +63,10 @@ pub struct ClientConfig {
     pub retry_delay: Duration,
     /// Connection attempts per download before it fails for good.
     pub max_connect_attempts: u32,
+    /// Uploads running at once.
+    pub upload_slots: usize,
+    /// Files one user may have waiting in our upload queue.
+    pub max_queued_uploads_per_user: usize,
 }
 
 impl Default for ClientConfig {
@@ -70,6 +77,8 @@ impl Default for ClientConfig {
             max_search_results: 5000,
             retry_delay: Duration::from_secs(60),
             max_connect_attempts: 10,
+            upload_slots: 2,
+            max_queued_uploads_per_user: 1000,
         }
     }
 }
@@ -155,6 +164,7 @@ pub enum ClientEvent {
         response: SearchResponse,
     },
     Download(DownloadUpdate),
+    Upload(UploadUpdate),
     /// A server message nothing in the client handles.
     Server(ServerResponse),
     /// The server connection ended; no further events follow.
@@ -194,6 +204,10 @@ enum Command {
         reply: oneshot::Sender<Result<UserInfo, String>>,
     },
     SetShares(Arc<ShareIndex>),
+    CancelUpload {
+        id: UploadId,
+    },
+    ClearUploads,
 }
 
 /// A request to a peer that didn't work out.
@@ -238,6 +252,7 @@ impl Client {
             infos: HashMap::new(),
             shares: Arc::new(ShareIndex::empty()),
             listing: Listing::Ready(Arc::new(empty_listing())),
+            uploads: uploads::Uploads::default(),
         };
         tokio::spawn(actor.run());
         let client = Self {
@@ -290,6 +305,16 @@ impl Client {
     /// the same file resumes it.
     pub fn cancel_download(&self, id: DownloadId) -> Result<(), SessionClosed> {
         self.command(Command::Cancel { id })
+    }
+
+    /// Stops an upload; the peer is told it was cancelled.
+    pub fn cancel_upload(&self, id: UploadId) -> Result<(), SessionClosed> {
+        self.command(Command::CancelUpload { id })
+    }
+
+    /// Forgets completed, failed and cancelled uploads.
+    pub fn clear_uploads(&self) -> Result<(), SessionClosed> {
+        self.command(Command::ClearUploads)
     }
 
     /// Replaces what we share: browse requests are answered from it and the
@@ -367,6 +392,19 @@ enum Internal {
         id: DownloadId,
     },
     /// The compressed share listing for `generation` is ready.
+    UploadProgress {
+        id: UploadId,
+        bytes: u64,
+    },
+    /// An upload ended; on success, with its speed in bytes per second.
+    UploadFinished {
+        id: UploadId,
+        result: Result<u32, String>,
+    },
+    UploadOfferTimeout {
+        id: UploadId,
+        token: u32,
+    },
     ListingReady {
         generation: u64,
         payload: Arc<Vec<u8>>,
@@ -438,6 +476,7 @@ struct Actor {
     infos: HashMap<String, Vec<oneshot::Sender<Result<UserInfo, String>>>>,
     shares: Arc<ShareIndex>,
     listing: Listing,
+    uploads: uploads::Uploads,
 }
 
 /// Our share listing, compressed once per index for every browse.
@@ -471,6 +510,10 @@ impl Actor {
             if self.queue_changed {
                 self.queue_changed = false;
                 self.start_waiting().await;
+            }
+            if self.uploads.changed {
+                self.uploads.changed = false;
+                self.start_uploads().await;
             }
         }
     }
@@ -602,6 +645,8 @@ impl Actor {
                     self.send_to(&username, PeerMessage::UserInfoRequest);
                 }
             }
+            Command::CancelUpload { id } => self.cancel_upload(id).await,
+            Command::ClearUploads => self.clear_uploads(),
             Command::Cancel { id } => {
                 let Some(download) = self.downloads.get_mut(&id) else {
                     return;
@@ -720,6 +765,11 @@ impl Actor {
                     self.queue_changed = true;
                 }
             }
+            Internal::UploadProgress { id, bytes } => self.on_upload_progress(id, bytes).await,
+            Internal::UploadFinished { id, result } => self.on_upload_finished(id, result).await,
+            Internal::UploadOfferTimeout { id, token } => {
+                self.on_upload_offer_timeout(id, token).await;
+            }
             Internal::ListingReady {
                 generation,
                 payload,
@@ -825,6 +875,7 @@ impl Actor {
         self.request_file(id).await;
     }
 
+    #[allow(clippy::too_many_lines, reason = "one flat match arm per message")]
     async fn on_peer_message(&mut self, username: String, message: PeerMessage) {
         match message {
             PeerMessage::FileSearchResponse(response) => {
@@ -844,6 +895,12 @@ impl Actor {
                 path,
                 size,
             } => self.on_upload_offer(&username, token, &path, size).await,
+            PeerMessage::TransferRequest {
+                direction: TransferDirection::Download,
+                token,
+                path,
+                ..
+            } => self.on_download_request(&username, token, path).await,
             PeerMessage::TransferRequest { token, .. } => {
                 let reply = PeerMessage::TransferResponse {
                     token,
@@ -853,9 +910,18 @@ impl Actor {
                 };
                 self.send_to(&username, reply);
             }
-            PeerMessage::QueueUpload { path } => {
-                let reason = NOT_SHARED.to_owned();
-                self.send_to(&username, PeerMessage::UploadDenied { path, reason });
+            PeerMessage::TransferResponse {
+                token,
+                allowed,
+                reason,
+                ..
+            } => {
+                self.on_upload_reply(&username, token, allowed, reason)
+                    .await;
+            }
+            PeerMessage::QueueUpload { path } => self.on_queue_upload(&username, path).await,
+            PeerMessage::PlaceInQueueRequest { path } => {
+                self.on_place_in_queue_request(&username, path);
             }
             PeerMessage::PlaceInQueueResponse { path, place } => {
                 let queued = |s: &DownloadState| matches!(s, DownloadState::Queued { .. });
@@ -881,14 +947,7 @@ impl Actor {
                 }
             }
             PeerMessage::UserInfoRequest => {
-                let info = UserInfo {
-                    description: String::new(),
-                    picture: None,
-                    upload_slots: 0,
-                    queue_length: 0,
-                    slot_free: false,
-                    upload_permission: Some(0),
-                };
+                let info = self.user_info();
                 self.send_to(&username, PeerMessage::UserInfoResponse(info));
             }
             PeerMessage::SharedFileListRequest => match &mut self.listing {

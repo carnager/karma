@@ -33,9 +33,12 @@ password = "your-password"
 # max_active = 50
 
 [shares]
-# Folders shared with other users. (Sharing isn't implemented yet; Karma
-# keeps the list for when it is.)
+# Folders shared with other users; the Settings page in the web UI edits
+# this list.
 # directories = ["~/Music"]
+
+# Uploads running at once (one per user at a time).
+# upload_slots = 2
 
 [api]
 # Where karmad's HTTP API (and later the web UI) listens. Keep it on

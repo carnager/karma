@@ -240,6 +240,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/uploads": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Files others download from us, oldest first. */
+        get: operations["list_uploads"];
+        put?: never;
+        post?: never;
+        /** Forget completed, failed and cancelled uploads. */
+        delete: operations["clear_uploads"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/uploads/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Cancel an upload if it's still going (the user is told), and forget it. */
+        delete: operations["remove_upload"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/users/{username}/info": {
         parameters: {
             query?: never;
@@ -401,6 +436,14 @@ export interface components {
             id: number;
             /** @enum {string} */
             type: "download_removed";
+        } | (components["schemas"]["Upload"] & {
+            /** @enum {string} */
+            type: "upload";
+        }) | {
+            /** Format: int64 */
+            id: number;
+            /** @enum {string} */
+            type: "upload_removed";
         } | {
             result: components["schemas"]["SearchResult"];
             /** Format: int32 */
@@ -561,6 +604,43 @@ export interface components {
             username: string;
             /** @description Version of karmad. */
             version: string;
+        };
+        /** @description A file someone downloads from us. */
+        Upload: {
+            /** Format: int64 */
+            id: number;
+            /** @description The shared file's path as peers see it. */
+            path: string;
+            state: components["schemas"]["UploadState"];
+            username: string;
+        };
+        UploadState: {
+            /** @enum {string} */
+            state: "queued";
+        } | {
+            /** Format: int64 */
+            size: number;
+            /** @enum {string} */
+            state: "starting";
+        } | {
+            /** Format: int64 */
+            bytes: number;
+            /** Format: int64 */
+            size: number;
+            /** @enum {string} */
+            state: "transferring";
+        } | {
+            /** Format: int64 */
+            size: number;
+            /** @enum {string} */
+            state: "completed";
+        } | {
+            reason: string;
+            /** @enum {string} */
+            state: "failed";
+        } | {
+            /** @enum {string} */
+            state: "cancelled";
         };
         /** @description What a user tells about themselves. */
         UserInfo: {
@@ -1021,6 +1101,71 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Status"];
+                };
+            };
+        };
+    };
+    list_uploads: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Upload"][];
+                };
+            };
+        };
+    };
+    clear_uploads: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Removed"];
+                };
+            };
+        };
+    };
+    remove_upload: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
         };

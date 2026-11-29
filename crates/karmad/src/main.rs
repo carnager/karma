@@ -111,6 +111,7 @@ async fn run() -> Result<(), String> {
             client: ClientConfig {
                 max_active_downloads: config.downloads.max_active,
                 max_peer_connections: config.network.max_peer_connections,
+                upload_slots: config.shares.upload_slots,
                 ..ClientConfig::default()
             },
             download_dir: config.downloads.directory().map_err(|e| e.to_string())?,

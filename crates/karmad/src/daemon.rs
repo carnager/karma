@@ -44,6 +44,19 @@ pub struct DaemonConfig {
     pub cache_path: Option<PathBuf>,
 }
 
+/// Uploads of this daemon run. The client numbers them anew per session, so
+/// they get lasting ids here.
+#[derive(Default)]
+struct Uploads {
+    list: BTreeMap<u64, api::Upload>,
+    /// This session's client id → our id.
+    ids: std::collections::HashMap<karma_core::UploadId, u64>,
+    /// Client ids of uploads removed from the list; their last updates
+    /// (like the cancellation) must not bring them back.
+    forgotten: std::collections::HashSet<karma_core::UploadId>,
+    next_id: u64,
+}
+
 struct Shares {
     index: Arc<ShareIndex>,
     status: api::ShareStatus,
@@ -99,6 +112,7 @@ pub struct Daemon {
     paths: Mutex<Paths>,
     shares: Mutex<Shares>,
     rescan: Notify,
+    uploads: Mutex<Uploads>,
     store: Mutex<Store>,
     client: Mutex<Option<Client>>,
     connection: Mutex<(api::Connection, Option<u16>)>,
@@ -150,6 +164,7 @@ impl Daemon {
                 status: api::ShareStatus::default(),
             }),
             rescan: Notify::new(),
+            uploads: Mutex::new(Uploads::default()),
             store: Mutex::new(store),
             client: Mutex::new(None),
             connection: Mutex::new((api::Connection::Connecting, None)),
@@ -506,6 +521,112 @@ impl Daemon {
         self.publish(api::Event::Shares(status));
     }
 
+    // --- uploads ---
+
+    #[must_use]
+    pub fn uploads(&self) -> Vec<api::Upload> {
+        lock(&self.uploads).list.values().cloned().collect()
+    }
+
+    /// Cancels an upload if it's still going, and forgets it.
+    pub fn remove_upload(&self, id: u64) -> Result<(), DaemonError> {
+        let client_id = {
+            let mut uploads = lock(&self.uploads);
+            if uploads.list.remove(&id).is_none() {
+                return Err(DaemonError::NotFound("upload"));
+            }
+            let client_id = uploads
+                .ids
+                .iter()
+                .find(|(_, ours)| **ours == id)
+                .map(|(c, _)| *c);
+            if let Some(c) = client_id {
+                uploads.ids.remove(&c);
+                uploads.forgotten.insert(c);
+            }
+            client_id
+        };
+        if let (Some(client_id), Some(client)) = (client_id, lock(&self.client).clone()) {
+            let _ = client.cancel_upload(client_id);
+        }
+        self.publish(api::Event::UploadRemoved { id });
+        Ok(())
+    }
+
+    /// Forgets completed, failed and cancelled uploads.
+    pub fn clear_uploads(&self) -> Vec<u64> {
+        let removed: Vec<u64> = {
+            let mut uploads = lock(&self.uploads);
+            let finished: Vec<u64> = uploads
+                .list
+                .iter()
+                .filter(|(_, u)| u.state.is_finished())
+                .map(|(id, _)| *id)
+                .collect();
+            for id in &finished {
+                uploads.list.remove(id);
+            }
+            uploads.ids.retain(|_, ours| !finished.contains(ours));
+            finished
+        };
+        if let Some(client) = lock(&self.client).clone() {
+            let _ = client.clear_uploads();
+        }
+        for &id in &removed {
+            self.publish(api::Event::UploadRemoved { id });
+        }
+        removed
+    }
+
+    fn on_upload(&self, update: karma_core::UploadUpdate) {
+        let upload = {
+            let mut uploads = lock(&self.uploads);
+            if uploads.forgotten.contains(&update.id) {
+                return;
+            }
+            let id = if let Some(&id) = uploads.ids.get(&update.id) {
+                id
+            } else {
+                uploads.next_id += 1;
+                let id = uploads.next_id;
+                uploads.ids.insert(update.id, id);
+                id
+            };
+            let upload = api::Upload {
+                id,
+                username: update.username,
+                path: update.path,
+                state: convert::upload_state(&update.state),
+            };
+            uploads.list.insert(id, upload.clone());
+            upload
+        };
+        self.publish(api::Event::Upload(upload));
+    }
+
+    /// A session ended: its unfinished uploads ended with it.
+    fn end_uploads(&self) {
+        let ended: Vec<api::Upload> = {
+            let mut uploads = lock(&self.uploads);
+            uploads.ids.clear();
+            uploads.forgotten.clear();
+            uploads
+                .list
+                .values_mut()
+                .filter(|u| !u.state.is_finished())
+                .map(|u| {
+                    u.state = api::UploadState::Failed {
+                        reason: "disconnected".into(),
+                    };
+                    u.clone()
+                })
+                .collect()
+        };
+        for upload in ended {
+            self.publish(api::Event::Upload(upload));
+        }
+    }
+
     // --- users ---
 
     pub async fn user_info(&self, username: &str) -> Result<api::UserInfo, DaemonError> {
@@ -563,6 +684,7 @@ impl Daemon {
                     self.restore_downloads(&client);
                     let ended = self.pump(events).await;
                     *lock(&self.client) = None;
+                    self.end_uploads();
                     match ended {
                         Ended::Relogged => {
                             warn!("logged out: the account was used elsewhere");
@@ -656,6 +778,7 @@ impl Daemon {
                     drop(searches);
                     self.publish(api::Event::SearchResult { search_id, result });
                 }
+                ClientEvent::Upload(update) => self.on_upload(update),
                 ClientEvent::Server(ServerResponse::Relogged) => relogged = true,
                 ClientEvent::Server(_) => {}
                 ClientEvent::Closed(error) => {

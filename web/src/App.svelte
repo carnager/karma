@@ -16,7 +16,8 @@
   function parse(hash: string): Route {
     const [, view, arg] = hash.replace(/^#\/?/, "").match(/^([^/]*)\/?(.*)$/) ?? [];
     const decoded = arg ? decodeURIComponent(arg) : null;
-    if (view === "transfers" || view === "settings") return { view, arg: null };
+    if (view === "transfers") return { view, arg: arg === "uploads" ? "uploads" : null };
+    if (view === "settings") return { view, arg: null };
     if (view === "browse") return { view, arg: decoded };
     return { view: "search", arg: decoded };
   }
@@ -38,7 +39,7 @@
   <Header view={route.view} />
   <main>
     {#if route.view === "transfers"}
-      <Transfers />
+      <Transfers tab={route.arg === "uploads" ? "uploads" : "downloads"} />
     {:else if route.view === "settings"}
       <Settings />
     {:else if route.view === "browse"}

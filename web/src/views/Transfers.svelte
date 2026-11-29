@@ -1,10 +1,18 @@
 <script lang="ts">
   import Icon from "../components/Icon.svelte";
   import Progress from "../components/Progress.svelte";
+  import UploadList from "../components/UploadList.svelte";
   import { basename, bytes, isActive, isFinished, speed, stateLabel } from "../lib/format";
   import { transferGroups } from "../lib/group";
   import { karma } from "../lib/store.svelte";
   import type { Download } from "../lib/types";
+
+  let { tab }: { tab: "downloads" | "uploads" } = $props();
+
+  const activeUploads = $derived(
+    [...karma.uploads.values()].filter((u) => ["queued", "starting", "transferring"].includes(u.state.state))
+      .length,
+  );
 
   type Show = "all" | "active" | "done" | "failed";
   let show = $state<Show>("all");
@@ -85,6 +93,24 @@
 </script>
 
 <div class="mx-auto max-w-6xl px-4 py-6">
+  <nav class="mb-4 flex gap-4 border-b border-line text-[14px]" aria-label="Transfers">
+    {#each [["downloads", "Downloads", counts.active], ["uploads", "Uploads", activeUploads]] as const as [id, label, count] (id)}
+      <a
+        href="#/transfers{id === 'uploads' ? '/uploads' : ''}"
+        class="-mb-px flex items-center gap-1.5 border-b-2 px-0.5 pb-2 {tab === id
+          ? 'border-accent font-medium text-fg'
+          : 'border-transparent text-muted hover:text-fg'}"
+        aria-current={tab === id ? "page" : undefined}
+      >
+        {label}
+        {#if count > 0}<span class="num text-[12px] text-muted">{count}</span>{/if}
+      </a>
+    {/each}
+  </nav>
+
+  {#if tab === "uploads"}
+    <UploadList />
+  {:else}
   <div class="flex flex-wrap items-center gap-2">
     <div class="flex h-8 rounded-md border border-line bg-surface p-0.5 text-[13px]" role="radiogroup" aria-label="Show">
       {#each [["all", "All", all.length], ["active", "Active", counts.active], ["done", "Done", counts.done], ["failed", "Failed", counts.failed]] as const as [value, label, count] (value)}
@@ -210,5 +236,6 @@
         </article>
       {/each}
     </div>
+  {/if}
   {/if}
 </div>

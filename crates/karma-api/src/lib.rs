@@ -161,6 +161,49 @@ impl DownloadState {
     }
 }
 
+/// A file someone downloads from us.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Upload {
+    pub id: u64,
+    pub username: String,
+    /// The shared file's path as peers see it.
+    pub path: String,
+    pub state: UploadState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum UploadState {
+    /// Waiting for a free upload slot.
+    Queued,
+    /// Offered to the user; waiting for them to accept and connect.
+    Starting {
+        size: u64,
+    },
+    Transferring {
+        bytes: u64,
+        size: u64,
+    },
+    Completed {
+        size: u64,
+    },
+    Failed {
+        reason: String,
+    },
+    Cancelled,
+}
+
+impl UploadState {
+    /// Completed, failed or cancelled.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        matches!(
+            self,
+            Self::Completed { .. } | Self::Failed { .. } | Self::Cancelled
+        )
+    }
+}
+
 /// What a user tells about themselves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct UserInfo {
@@ -257,6 +300,10 @@ pub enum Event {
     Download(Download),
     /// A download was removed from the list.
     DownloadRemoved { id: u64 },
+    /// An upload was added or changed.
+    Upload(Upload),
+    /// An upload was removed from the list.
+    UploadRemoved { id: u64 },
     /// A peer answered a search.
     SearchResult {
         search_id: u32,

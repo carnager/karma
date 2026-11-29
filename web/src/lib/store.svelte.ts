@@ -16,6 +16,7 @@ import type {
   ShareStatus,
   Shares,
   Status,
+  Upload,
   UserInfo,
 } from "./types";
 
@@ -37,6 +38,9 @@ class Karma {
   downloads = new SvelteMap<number, Download>();
   /** Current download speed per transferring download. */
   rates = new SvelteMap<number, number>();
+  uploads = new SvelteMap<number, Upload>();
+  /** Current upload speed per transferring upload. */
+  uploadRates = new SvelteMap<number, number>();
   searches = $state<Search[]>([]);
   /** Results of searches that have been opened. */
   results = new SvelteMap<number, SearchResult[]>();
@@ -47,6 +51,7 @@ class Karma {
   #retry: ReturnType<typeof setTimeout> | null = null;
   #noticeTimer: ReturnType<typeof setTimeout> | null = null;
   #rates = new Map<number, Rate>();
+  #uploadRates = new Map<number, Rate>();
   #started = false;
 
   constructor() {
@@ -79,13 +84,16 @@ class Karma {
 
   async refresh(): Promise<void> {
     try {
-      const [status, downloads, searches, settings, shares] = await Promise.all([
+      const [status, downloads, searches, settings, shares, uploads] = await Promise.all([
         request<Status>("GET", "/status"),
         request<Download[]>("GET", "/downloads"),
         request<Search[]>("GET", "/searches"),
         request<Settings>("GET", "/settings"),
         request<ShareStatus>("GET", "/shares"),
+        request<Upload[]>("GET", "/uploads"),
       ]);
+      this.uploads.clear();
+      for (const u of uploads) this.uploads.set(u.id, u);
       this.status = status;
       this.settings = settings;
       this.shares = shares;
@@ -155,6 +163,17 @@ class Karma {
         this.downloads.set(download.id, download);
         break;
       }
+      case "upload": {
+        const { type: _, ...upload } = event;
+        this.#trackUploadRate(upload);
+        this.uploads.set(upload.id, upload);
+        break;
+      }
+      case "upload_removed":
+        this.uploads.delete(event.id);
+        this.uploadRates.delete(event.id);
+        this.#uploadRates.delete(event.id);
+        break;
       case "download_removed":
         this.downloads.delete(event.id);
         this.rates.delete(event.id);
@@ -177,24 +196,11 @@ class Karma {
   }
 
   #trackRate(download: Download): void {
-    const state = download.state;
-    if (state.state !== "transferring") {
-      this.#rates.delete(download.id);
-      this.rates.delete(download.id);
-      return;
-    }
-    const now = performance.now();
-    const last = this.#rates.get(download.id);
-    if (!last) {
-      this.#rates.set(download.id, { bytes: state.bytes, at: now, perSecond: 0 });
-      return;
-    }
-    const seconds = (now - last.at) / 1000;
-    if (seconds < 0.2) return;
-    const instant = Math.max(0, state.bytes - last.bytes) / seconds;
-    const perSecond = last.perSecond ? last.perSecond * 0.6 + instant * 0.4 : instant;
-    this.#rates.set(download.id, { bytes: state.bytes, at: now, perSecond });
-    this.rates.set(download.id, perSecond);
+    trackRate(download.id, download.state, this.#rates, this.rates);
+  }
+
+  #trackUploadRate(upload: Upload): void {
+    trackRate(upload.id, upload.state, this.#uploadRates, this.uploadRates);
   }
 
   // --- actions ---
@@ -312,6 +318,24 @@ class Karma {
     return request<DirListing>("GET", `/directories${query}`);
   }
 
+  async removeUpload(id: number): Promise<void> {
+    try {
+      await request("DELETE", `/uploads/${id}`);
+      this.uploads.delete(id);
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  async clearUploads(): Promise<void> {
+    try {
+      const removed = await request<Removed>("DELETE", "/uploads");
+      for (const id of removed.ids) this.uploads.delete(id);
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
   browse(username: string): Promise<Shares> {
     return request<Shares>("GET", `/users/${encodeURIComponent(username)}/shares`);
   }
@@ -327,6 +351,35 @@ class Karma {
   isQueued(username: string, path: string): boolean {
     return this.#queued.has(`${username}\n${path}`);
   }
+}
+
+/**
+ * Smooths transfer speed over the last few progress updates. `raw` keeps the
+ * bookkeeping, `shown` the speeds the UI reads.
+ */
+function trackRate(
+  id: number,
+  state: { state: string; bytes?: number },
+  raw: Map<number, Rate>,
+  shown: SvelteMap<number, number>,
+): void {
+  if (state.state !== "transferring" || state.bytes == null) {
+    raw.delete(id);
+    shown.delete(id);
+    return;
+  }
+  const now = performance.now();
+  const last = raw.get(id);
+  if (!last) {
+    raw.set(id, { bytes: state.bytes, at: now, perSecond: 0 });
+    return;
+  }
+  const seconds = (now - last.at) / 1000;
+  if (seconds < 0.2) return;
+  const instant = Math.max(0, state.bytes - last.bytes) / seconds;
+  const perSecond = last.perSecond ? last.perSecond * 0.6 + instant * 0.4 : instant;
+  raw.set(id, { bytes: state.bytes, at: now, perSecond });
+  shown.set(id, perSecond);
 }
 
 export const karma = new Karma();

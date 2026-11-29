@@ -12,7 +12,7 @@ use axum::{Json, Router};
 use karma_api::{
     ApiError, Connection, DirListing, Download, DownloadState, Event, File, Folder, NewDownloads,
     NewSearch, Removed, Search, SearchResult, SearchResults, Settings, SettingsUpdate, ShareStatus,
-    Shares, Status, UserInfo,
+    Shares, Status, Upload, UploadState, UserInfo,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -48,6 +48,8 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
         )
         .route("/downloads/{id}", axum::routing::delete(remove_download))
         .route("/downloads/{id}/retry", post(retry_download))
+        .route("/uploads", get(list_uploads).delete(clear_uploads))
+        .route("/uploads/{id}", axum::routing::delete(remove_upload))
         .route("/users/{username}/info", get(user_info))
         .route("/users/{username}/picture", get(user_picture))
         .route("/users/{username}/shares", get(user_shares))
@@ -85,6 +87,9 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
         remove_download,
         clear_downloads,
         retry_download,
+        list_uploads,
+        clear_uploads,
+        remove_upload,
         user_info,
         user_picture,
         user_shares,
@@ -107,6 +112,8 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
         Download,
         DownloadState,
         Event,
+        Upload,
+        UploadState,
         UserInfo,
         Shares,
         Folder,
@@ -338,6 +345,35 @@ async fn retry_download(
     Path(id): Path<u64>,
 ) -> Result<Json<Download>, DaemonError> {
     state.daemon.retry_download(id).map(Json)
+}
+
+/// Files others download from us, oldest first.
+#[utoipa::path(get, path = "/api/v1/uploads", responses((status = 200, body = [Upload])))]
+async fn list_uploads(State(state): State<AppState>) -> Json<Vec<Upload>> {
+    Json(state.daemon.uploads())
+}
+
+/// Forget completed, failed and cancelled uploads.
+#[utoipa::path(delete, path = "/api/v1/uploads", responses((status = 200, body = Removed)))]
+async fn clear_uploads(State(state): State<AppState>) -> Json<Removed> {
+    Json(Removed {
+        ids: state.daemon.clear_uploads(),
+    })
+}
+
+/// Cancel an upload if it's still going (the user is told), and forget it.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/uploads/{id}",
+    params(("id" = u64, Path)),
+    responses((status = 204), (status = 404, body = ApiError))
+)]
+async fn remove_upload(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+) -> Result<StatusCode, DaemonError> {
+    state.daemon.remove_upload(id)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Ask a user about themselves.

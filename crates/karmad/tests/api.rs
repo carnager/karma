@@ -738,3 +738,76 @@ async fn scans_shares_and_tells_the_server() {
     assert_eq!(status, StatusCode::ACCEPTED);
     wait_scanned(&router, 2).await;
 }
+
+#[tokio::test]
+async fn uploads_show_up_and_can_be_cancelled() {
+    let server = FakeServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let music = dir.path().join("Music");
+    std::fs::create_dir_all(music.join("Album")).unwrap();
+    std::fs::write(music.join("Album/01.flac"), vec![1u8; 4096]).unwrap();
+    let mut config = config(server.addr, &dir.path().join("dl"));
+    config.share_dirs = vec![music];
+    let daemon = Daemon::new(config, Store::open_in_memory().unwrap());
+    daemon.spawn();
+    wait_for(&daemon, "connected").await;
+    let router = api::router(daemon.clone(), TOKEN);
+    wait_scanned(&router, 1).await;
+
+    // A peer queues one of our files.
+    let port = daemon.status().listen_port.unwrap();
+    let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let init = PeerInit::PeerInit {
+        username: "bob".into(),
+        kind: ConnectionType::Peer,
+        token: 0,
+    };
+    sock.write_all(&init.to_frame()).await.unwrap();
+    let mut bob = karma_core::PeerConnection::new("tester", sock);
+    bob.send(&PeerMessage::QueueUpload {
+        path: "Music\\Album\\01.flac".into(),
+    })
+    .await
+    .unwrap();
+    // The offer arrives: the upload is running.
+    let offer = tokio::time::timeout(TIMEOUT, bob.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(offer, PeerMessage::TransferRequest { .. }),
+        "{offer:?}"
+    );
+
+    let (_, uploads) = authed(&router, "GET", "/api/v1/uploads", None).await;
+    assert_eq!(uploads[0]["username"], "bob");
+    assert_eq!(uploads[0]["path"], "Music\\Album\\01.flac");
+    assert_eq!(uploads[0]["state"]["state"], "starting");
+    assert_eq!(uploads[0]["state"]["size"], 4096);
+
+    let id = uploads[0]["id"].as_u64().unwrap();
+    let uri = format!("/api/v1/uploads/{id}");
+    assert_eq!(
+        authed(&router, "DELETE", &uri, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let denied = tokio::time::timeout(TIMEOUT, bob.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        denied,
+        PeerMessage::UploadDenied {
+            path: "Music\\Album\\01.flac".into(),
+            reason: "Cancelled".into()
+        }
+    );
+    let (_, uploads) = authed(&router, "GET", "/api/v1/uploads", None).await;
+    assert_eq!(uploads, json!([]));
+    assert_eq!(
+        authed(&router, "DELETE", &uri, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+}

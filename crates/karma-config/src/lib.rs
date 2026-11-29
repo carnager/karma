@@ -32,12 +32,28 @@ pub struct Config {
 }
 
 /// Folders shared with the network.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SharesConfig {
     /// A leading `~/` means the home directory.
     #[serde(default)]
     directories: Vec<PathBuf>,
+    /// Uploads running at once.
+    #[serde(default = "default_upload_slots")]
+    pub upload_slots: usize,
+}
+
+impl Default for SharesConfig {
+    fn default() -> Self {
+        Self {
+            directories: Vec::new(),
+            upload_slots: default_upload_slots(),
+        }
+    }
+}
+
+fn default_upload_slots() -> usize {
+    2
 }
 
 impl SharesConfig {

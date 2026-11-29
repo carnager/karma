@@ -80,6 +80,7 @@ is public.
 | `GET/PUT /settings` | download and shared folders; saved to the config file |
 | `GET /directories?path=` | subfolders on the daemon's machine, for picking folders remotely |
 | `GET /shares`, `POST /shares/rescan` | what's shared, scan progress, rescan after adding files |
+| `GET /uploads`, `DELETE /uploads/{id}`, `DELETE /uploads` | files others download from us; cancel, clear finished |
 | `GET /events` | WebSocket of JSON events: status, downloads, search results |
 
 ```sh
@@ -137,7 +138,7 @@ scripts that generate usernames; use one fixed account.
 4. ~~Downloads: queueing, transfer negotiation, resume, persistent queue,
    limits~~
 5. ~~`karmad` with REST + WebSocket events + OpenAPI, web UI (Search, Transfers, Browse)~~
-6. Sharing: ~~index and browsing~~, uploads, answering searches (distributed
+6. Sharing: ~~index and browsing, uploads~~, answering searches (distributed
    network), UPnP/NAT-PMP
 7. Chat, rooms, browse, wishlists
 8. Native client on `karma-client`

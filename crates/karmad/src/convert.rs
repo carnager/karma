@@ -1,7 +1,7 @@
 //! Core types to API types.
 
 use karma_api as api;
-use karma_core::DownloadState;
+use karma_core::{DownloadState, UploadState};
 use karma_proto::peer::{FileEntry, SearchResponse, SharedFileList};
 use karma_store::StoredDownload;
 
@@ -79,5 +79,16 @@ pub fn shares(username: &str, list: &SharedFileList) -> api::Shares {
                     .collect(),
             })
             .collect(),
+    }
+}
+
+pub fn upload_state(state: &UploadState) -> api::UploadState {
+    match state.clone() {
+        UploadState::Queued => api::UploadState::Queued,
+        UploadState::Starting { size } => api::UploadState::Starting { size },
+        UploadState::Transferring { bytes, size } => api::UploadState::Transferring { bytes, size },
+        UploadState::Completed { size } => api::UploadState::Completed { size },
+        UploadState::Failed { reason } => api::UploadState::Failed { reason },
+        UploadState::Cancelled => api::UploadState::Cancelled,
     }
 }
