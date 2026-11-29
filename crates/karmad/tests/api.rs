@@ -553,3 +553,33 @@ async fn offline_user_is_a_bad_gateway() {
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert_eq!(body["error"], "user is offline");
 }
+
+#[tokio::test]
+async fn serves_the_web_ui_next_to_the_api() {
+    let h = connected().await;
+    let app = karmad::app(h.daemon.clone(), TOKEN);
+    let get = |uri: &'static str| {
+        let app = app.clone();
+        async move {
+            app.oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+        }
+    };
+    // The UI needs no token (it asks for one itself); client-side routes
+    // render the same page as `/`.
+    let root = get("/").await;
+    let route = get("/transfers").await;
+    assert_eq!(root.status(), route.status());
+    let root_type = root.headers()["content-type"].to_str().unwrap().to_owned();
+    assert!(root_type.starts_with("text/html"), "{root_type}");
+    assert_eq!(
+        get("/assets/missing-1234.js").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    // The API still requires the token.
+    assert_eq!(
+        get("/api/v1/status").await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+}

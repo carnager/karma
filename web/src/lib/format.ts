@@ -1,0 +1,144 @@
+import type { DownloadState, File } from "./types";
+
+export function bytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = n / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  return `${value.toFixed(value < 10 ? 1 : 0)} ${units[unit]}`;
+}
+
+export function speed(bytesPerSecond: number): string {
+  return `${bytes(Math.round(bytesPerSecond))}/s`;
+}
+
+export function duration(seconds: number | null | undefined): string {
+  if (seconds == null) return "";
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const s = Math.floor(seconds % 60);
+  const mm = h ? String(m).padStart(2, "0") : String(m);
+  return `${h ? `${h}:` : ""}${mm}:${String(s).padStart(2, "0")}`;
+}
+
+/** The last part of a backslash-separated remote path. */
+export function basename(path: string): string {
+  const i = path.lastIndexOf("\\");
+  return i < 0 ? path : path.slice(i + 1);
+}
+
+/** Everything before the last backslash. */
+export function dirname(path: string): string {
+  const i = path.lastIndexOf("\\");
+  return i < 0 ? "" : path.slice(0, i);
+}
+
+/** A remote path for display: share-root prefixes like `@@abcde` mean nothing to people. */
+export function displayPath(path: string): string {
+  return path.replace(/^@@[^\\]*\\?/, "");
+}
+
+/** Disc folders like "CD1", "Disc 2" or "02" say little on their own. */
+const DISC = /^(cd|dis[ck]|disque)?[\s._-]*\d{1,2}$/i;
+
+/**
+ * A name for a local or remote directory: its last component, with the
+ * album folder in front when the last one is just a disc number.
+ */
+export function folderName(path: string): string {
+  const parts = path.split(/[\\/]/).filter((p) => p && !p.startsWith("@@"));
+  const last = parts.at(-1) ?? path;
+  const parent = parts.at(-2);
+  return parent && DISC.test(last.trim()) ? `${parent} · ${last}` : last;
+}
+
+export function extension(path: string): string {
+  const name = basename(path);
+  const dot = name.lastIndexOf(".");
+  return dot < 0 ? "" : name.slice(dot + 1).toLowerCase();
+}
+
+const LOSSLESS = new Set(["flac", "wav", "ape", "wv", "aiff", "aif", "alac", "dsf", "dff"]);
+const LOSSY = new Set(["mp3", "m4a", "aac", "ogg", "opus", "wma", "mpc"]);
+
+export function isAudio(path: string): boolean {
+  const ext = extension(path);
+  return LOSSLESS.has(ext) || LOSSY.has(ext);
+}
+
+export function isLossless(path: string): boolean {
+  return LOSSLESS.has(extension(path));
+}
+
+export interface Quality {
+  label: string;
+  lossless: boolean;
+  /** Lowest bitrate among lossy files, for filtering. */
+  bitrate: number | null;
+}
+
+/** A short quality label for a set of files, e.g. "FLAC 24/96" or "MP3 320". */
+export function quality(files: File[]): Quality | null {
+  const audio = files.filter((f) => isAudio(f.path));
+  if (audio.length === 0) return null;
+  const counts = new Map<string, number>();
+  for (const f of audio) counts.set(extension(f.path), (counts.get(extension(f.path)) ?? 0) + 1);
+  const ext = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]![0];
+  const ofFormat = audio.filter((f) => extension(f.path) === ext);
+  const format = ext.toUpperCase();
+  if (LOSSLESS.has(ext)) {
+    const depth = Math.max(...ofFormat.map((f) => f.bit_depth ?? 0));
+    const rate = Math.max(...ofFormat.map((f) => f.sample_rate ?? 0));
+    const detail = depth && rate ? ` ${depth}/${trimRate(rate)}` : "";
+    return { label: format + detail, lossless: true, bitrate: null };
+  }
+  const rates = ofFormat.map((f) => f.bitrate).filter((b): b is number => b != null && b > 0);
+  if (rates.length === 0) return { label: format, lossless: false, bitrate: null };
+  const min = Math.min(...rates);
+  const vbr = ofFormat.some((f) => f.vbr) || new Set(rates).size > 1;
+  const shown = vbr ? Math.round(rates.reduce((a, b) => a + b, 0) / rates.length) : min;
+  return { label: `${format} ${vbr ? "~" : ""}${shown}`, lossless: false, bitrate: min };
+}
+
+function trimRate(hz: number): string {
+  const k = hz / 1000;
+  return Number.isInteger(k) ? String(k) : k.toFixed(1);
+}
+
+/** A short human description of a download's state. */
+export function stateLabel(state: DownloadState): string {
+  switch (state.state) {
+    case "waiting":
+      return "Waiting";
+    case "offline":
+      return "User offline";
+    case "unreachable":
+      return "Unreachable, retrying";
+    case "connecting":
+      return "Connecting";
+    case "queued":
+      return state.place != null ? `Queued #${state.place}` : "Queued";
+    case "starting":
+      return "Starting";
+    case "transferring":
+      return "Downloading";
+    case "completed":
+      return "Done";
+    case "failed":
+      return "Failed";
+    case "cancelled":
+      return "Cancelled";
+  }
+}
+
+export function isFinished(state: DownloadState): boolean {
+  return state.state === "completed" || state.state === "failed" || state.state === "cancelled";
+}
+
+export function isActive(state: DownloadState): boolean {
+  return !isFinished(state);
+}

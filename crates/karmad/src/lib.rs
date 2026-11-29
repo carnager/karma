@@ -8,5 +8,14 @@ pub mod api;
 mod convert;
 pub mod daemon;
 pub mod token;
+pub mod ui;
+
+use std::sync::Arc;
 
 pub use daemon::{Daemon, DaemonConfig, DaemonError};
+
+/// The whole HTTP app: the API under `/api/v1` and the web UI everywhere
+/// else.
+pub fn app(daemon: Arc<Daemon>, token: &str) -> axum::Router {
+    api::router(daemon, token).merge(ui::router())
+}

@@ -1,0 +1,294 @@
+// The app's view of the daemon: fetched once, then kept current by the
+// WebSocket of events.
+
+import { SvelteMap } from "svelte/reactivity";
+import { ApiError, configure, eventsUrl, loadToken, request, saveToken } from "./api";
+import type {
+  Download,
+  Event,
+  Removed,
+  Search,
+  SearchResult,
+  SearchResults,
+  Shares,
+  Status,
+  UserInfo,
+} from "./types";
+
+type SocketState = "connecting" | "open" | "closed";
+
+/** Bytes per second, smoothed over the last few progress updates. */
+interface Rate {
+  bytes: number;
+  at: number;
+  perSecond: number;
+}
+
+class Karma {
+  token = $state<string | null>(loadToken());
+  status = $state<Status | null>(null);
+  socket = $state<SocketState>("closed");
+  downloads = new SvelteMap<number, Download>();
+  /** Current download speed per transferring download. */
+  rates = new SvelteMap<number, number>();
+  searches = $state<Search[]>([]);
+  /** Results of searches that have been opened. */
+  results = new SvelteMap<number, SearchResult[]>();
+  /** A short message shown at the bottom of the screen. */
+  notice = $state<{ text: string; error: boolean } | null>(null);
+
+  #ws: WebSocket | null = null;
+  #retry: ReturnType<typeof setTimeout> | null = null;
+  #noticeTimer: ReturnType<typeof setTimeout> | null = null;
+  #rates = new Map<number, Rate>();
+  #started = false;
+
+  constructor() {
+    configure(this.token, () => this.logout());
+  }
+
+  login(token: string): void {
+    this.token = token.trim();
+    saveToken(this.token);
+    configure(this.token, () => this.logout());
+    this.#started = false;
+    void this.start();
+  }
+
+  logout(): void {
+    this.token = null;
+    saveToken(null);
+    configure(null, () => {});
+    this.#closeSocket();
+    this.#started = false;
+  }
+
+  /** Loads everything and starts listening for events. */
+  async start(): Promise<void> {
+    if (!this.token || this.#started) return;
+    this.#started = true;
+    this.#openSocket();
+    await this.refresh();
+  }
+
+  async refresh(): Promise<void> {
+    try {
+      const [status, downloads, searches] = await Promise.all([
+        request<Status>("GET", "/status"),
+        request<Download[]>("GET", "/downloads"),
+        request<Search[]>("GET", "/searches"),
+      ]);
+      this.status = status;
+      this.downloads.clear();
+      for (const d of downloads) this.downloads.set(d.id, d);
+      this.searches = searches;
+      // Results we already show may have missed events.
+      for (const id of [...this.results.keys()]) void this.loadResults(id);
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 401)) this.fail(e);
+    }
+  }
+
+  #openSocket(): void {
+    this.#closeSocket();
+    this.socket = "connecting";
+    const ws = new WebSocket(eventsUrl());
+    this.#ws = ws;
+    let opened = false;
+    ws.onopen = () => {
+      opened = true;
+      this.socket = "open";
+    };
+    ws.onmessage = (message) => this.#apply(JSON.parse(message.data as string) as Event);
+    ws.onclose = () => {
+      if (this.#ws !== ws) return;
+      this.socket = "closed";
+      this.#ws = null;
+      if (!this.token) return;
+      // Missed events while away: reload on the next connection.
+      this.#retry = setTimeout(() => {
+        this.#openSocket();
+        void this.refresh();
+      }, opened ? 1000 : 3000);
+    };
+  }
+
+  #closeSocket(): void {
+    if (this.#retry) clearTimeout(this.#retry);
+    this.#retry = null;
+    const ws = this.#ws;
+    this.#ws = null;
+    ws?.close();
+    this.socket = "closed";
+  }
+
+  #apply(event: Event): void {
+    switch (event.type) {
+      case "status": {
+        const { type: _, ...status } = event;
+        this.status = status;
+        break;
+      }
+      case "download": {
+        const { type: _, ...download } = event;
+        this.#trackRate(download);
+        this.downloads.set(download.id, download);
+        break;
+      }
+      case "download_removed":
+        this.downloads.delete(event.id);
+        this.rates.delete(event.id);
+        this.#rates.delete(event.id);
+        break;
+      case "search_result": {
+        const current = this.results.get(event.search_id);
+        if (current) this.results.set(event.search_id, [...current, event.result]);
+        this.searches = this.searches.map((s) =>
+          s.id === event.search_id
+            ? { ...s, responses: s.responses + 1, files: s.files + event.result.files.length }
+            : s,
+        );
+        break;
+      }
+      case "lagged":
+        void this.refresh();
+        break;
+    }
+  }
+
+  #trackRate(download: Download): void {
+    const state = download.state;
+    if (state.state !== "transferring") {
+      this.#rates.delete(download.id);
+      this.rates.delete(download.id);
+      return;
+    }
+    const now = performance.now();
+    const last = this.#rates.get(download.id);
+    if (!last) {
+      this.#rates.set(download.id, { bytes: state.bytes, at: now, perSecond: 0 });
+      return;
+    }
+    const seconds = (now - last.at) / 1000;
+    if (seconds < 0.2) return;
+    const instant = Math.max(0, state.bytes - last.bytes) / seconds;
+    const perSecond = last.perSecond ? last.perSecond * 0.6 + instant * 0.4 : instant;
+    this.#rates.set(download.id, { bytes: state.bytes, at: now, perSecond });
+    this.rates.set(download.id, perSecond);
+  }
+
+  // --- actions ---
+
+  notify(text: string, error = false): void {
+    this.notice = { text, error };
+    if (this.#noticeTimer) clearTimeout(this.#noticeTimer);
+    this.#noticeTimer = setTimeout(() => (this.notice = null), error ? 6000 : 3000);
+  }
+
+  fail(e: unknown): void {
+    this.notify(e instanceof Error ? e.message : String(e), true);
+  }
+
+  async reconnect(): Promise<void> {
+    try {
+      await request("POST", "/connect");
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  async search(query: string): Promise<number | null> {
+    try {
+      const search = await request<Search>("POST", "/searches", { query });
+      this.searches = [...this.searches, search];
+      this.results.set(search.id, []);
+      return search.id;
+    } catch (e) {
+      this.fail(e);
+      return null;
+    }
+  }
+
+  async loadResults(id: number): Promise<void> {
+    try {
+      const results = await request<SearchResults>("GET", `/searches/${id}`);
+      this.results.set(id, results.results);
+      this.searches = this.searches.map((s) => (s.id === id ? results.search : s));
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) {
+        this.searches = this.searches.filter((s) => s.id !== id);
+        this.results.delete(id);
+      } else {
+        this.fail(e);
+      }
+    }
+  }
+
+  async removeSearch(id: number): Promise<void> {
+    this.searches = this.searches.filter((s) => s.id !== id);
+    this.results.delete(id);
+    try {
+      await request("DELETE", `/searches/${id}`);
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 404)) this.fail(e);
+    }
+  }
+
+  async download(username: string, files: string[]): Promise<void> {
+    if (files.length === 0) return;
+    try {
+      const added = await request<Download[]>("POST", "/downloads", { username, files });
+      for (const d of added) this.downloads.set(d.id, d);
+      this.notify(
+        added.length === 1 ? "Added 1 file to transfers" : `Added ${added.length} files to transfers`,
+      );
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  async removeDownload(id: number): Promise<void> {
+    try {
+      await request("DELETE", `/downloads/${id}`);
+      this.downloads.delete(id);
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  async retryDownload(id: number): Promise<void> {
+    try {
+      const download = await request<Download>("POST", `/downloads/${id}/retry`);
+      this.downloads.set(download.id, download);
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  async clearFinished(state: "finished" | "completed" | "failed" = "finished"): Promise<void> {
+    try {
+      const removed = await request<Removed>("DELETE", `/downloads?state=${state}`);
+      for (const id of removed.ids) this.downloads.delete(id);
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  browse(username: string): Promise<Shares> {
+    return request<Shares>("GET", `/users/${encodeURIComponent(username)}/shares`);
+  }
+
+  userInfo(username: string): Promise<UserInfo> {
+    return request<UserInfo>("GET", `/users/${encodeURIComponent(username)}/info`);
+  }
+
+  /** `username\npath` of every listed download, for quick lookups. */
+  #queued = $derived(new Set([...this.downloads.values()].map((d) => `${d.username}\n${d.path}`)));
+
+  /** Whether a remote file is already in the download list. */
+  isQueued(username: string, path: string): boolean {
+    return this.#queued.has(`${username}\n${path}`);
+  }
+}
+
+export const karma = new Karma();

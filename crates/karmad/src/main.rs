@@ -1,6 +1,8 @@
 //! ```text
-//! karmad [--config PATH] [--db PATH]          run the daemon
-//! karmad token [--config PATH] [--db PATH]    print the API token
+//! karmad [--config PATH] [--db PATH]                run the daemon
+//! karmad token [--url] [--config PATH] [--db PATH]  print the API token, or a
+//!                                                   link that logs the web UI in
+//! karmad openapi                                    print the API description
 //! ```
 //!
 //! The token lives next to the database, in `api-token`.
@@ -18,6 +20,8 @@ use tracing::info;
 #[derive(Default)]
 struct Args {
     token: bool,
+    url: bool,
+    openapi: bool,
     config: Option<PathBuf>,
     db: Option<PathBuf>,
 }
@@ -29,12 +33,15 @@ fn parse_args() -> Result<Args, String> {
         let mut value = || it.next().ok_or_else(|| format!("{arg} needs a value"));
         match arg.as_str() {
             "token" => args.token = true,
+            "openapi" => args.openapi = true,
+            "--url" => args.url = true,
             "--config" => args.config = Some(value()?.into()),
             "--db" => args.db = Some(value()?.into()),
             "-h" | "--help" => {
                 println!(
-                    "karmad [--config PATH] [--db PATH]        run the daemon\n\
-                     karmad token [--config PATH] [--db PATH]  print the API token"
+                    "karmad [--config PATH] [--db PATH]                run the daemon\n\
+                     karmad token [--url] [--config PATH] [--db PATH]  print the API token (or a login link)\n\
+                     karmad openapi                                    print the API description"
                 );
                 std::process::exit(0);
             }
@@ -61,6 +68,14 @@ async fn shutdown_signal() {
 
 async fn run() -> Result<(), String> {
     let args = parse_args()?;
+    if args.openapi {
+        use utoipa::OpenApi;
+        let spec = api::ApiDoc::openapi()
+            .to_pretty_json()
+            .map_err(|e| e.to_string())?;
+        println!("{spec}");
+        return Ok(());
+    }
     let db = match args.db {
         Some(db) => db,
         None => Store::default_path().map_err(|e| e.to_string())?,
@@ -68,7 +83,7 @@ async fn run() -> Result<(), String> {
     let token_path = db.with_file_name("api-token");
     let token =
         token::load_or_create(&token_path).map_err(|e| format!("{}: {e}", token_path.display()))?;
-    if args.token {
+    if args.token && !args.url {
         println!("{token}");
         return Ok(());
     }
@@ -78,6 +93,11 @@ async fn run() -> Result<(), String> {
         None => Config::default_path().map_err(|e| e.to_string())?,
     };
     let config = Config::load(&config_path).map_err(|e| e.to_string())?;
+    if args.token {
+        // The fragment never reaches the server or its logs.
+        println!("http://{}/#token={token}", config.api.listen);
+        return Ok(());
+    }
     let store = Store::open(&db).map_err(|e| e.to_string())?;
     let daemon = Daemon::new(
         DaemonConfig {
@@ -102,12 +122,11 @@ async fn run() -> Result<(), String> {
         .await
         .map_err(|e| format!("cannot listen on {}: {e}", config.api.listen))?;
     info!(
-        "API on http://{}{} (token: `karmad token`)",
-        config.api.listen,
-        karma_api::PREFIX
+        "web UI and API on http://{} (log in with the link from `karmad token --url`)",
+        config.api.listen
     );
     daemon.spawn();
-    axum::serve(listener, api::router(daemon, &token))
+    axum::serve(listener, karmad::app(daemon, &token))
         .with_graceful_shutdown(shutdown_signal())
         .await
         .map_err(|e| e.to_string())?;

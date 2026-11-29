@@ -17,6 +17,7 @@ crates/
   karma-api     Types of the daemon's HTTP/WebSocket API, shared with clients.
   karmad        The daemon: stays logged in, keeps the queue, serves the API.
   karma-testkit Test fixtures (a scriptable fake Soulseek server).
+web/            The web UI: Svelte 5 + Tailwind, embedded in karmad.
 ```
 
 Planned:
@@ -24,7 +25,6 @@ Planned:
 ```
   karma-shares      share index (SQLite FTS5), folder watcher, audio metadata
   karma-client      typed async Rust client for the API (used by the native client and CLI)
-web/                Svelte 5 + Tailwind UI, built to static files and embedded in karmad
 ```
 
 The native client builds on `karma-client`, so it never speaks Soulseek
@@ -87,6 +87,22 @@ curl -H "Authorization: Bearer $TOKEN" -d '{"query":"artist album"}' \
 
 `contrib/karmad.service` runs it as a systemd user service.
 
+## Web UI
+
+karmad serves the UI at `http://127.0.0.1:5030`. `karmad token --url` prints
+a link that logs the browser in; the token stays in the browser's local
+storage.
+
+```sh
+cd web && npm install && npm run build   # before building karmad for release
+cargo build --release -p karmad          # embeds web/dist
+```
+
+Debug builds read `web/dist` from disk, so a rebuilt UI shows up on reload.
+For hot reloading, run karmad and `npm run dev` in `web/` (it forwards the
+API). After changing the API, `npm run gen:api` regenerates the TypeScript
+types from karmad's `OpenAPI` description, and `npm run check` type-checks.
+
 ## Configuration
 
 `~/.config/karma/config.toml` (or `$XDG_CONFIG_HOME/karma/config.toml`); the
@@ -117,7 +133,7 @@ scripts that generate usernames; use one fixed account.
 3. ~~Searching and streaming search results~~
 4. ~~Downloads: queueing, transfer negotiation, resume, persistent queue,
    limits~~
-5. ~~`karmad` with REST + WebSocket events + OpenAPI~~, then the web UI (Search, Transfers)
+5. ~~`karmad` with REST + WebSocket events + OpenAPI, web UI (Search, Transfers, Browse)~~
 6. Sharing: index, uploads, slots, distributed network, UPnP/NAT-PMP
 7. Chat, rooms, browse, wishlists
 8. Native client on `karma-client`
