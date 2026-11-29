@@ -81,9 +81,12 @@ body {
   background: var(--accent-soft);
 }
 
-:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
+/* In the base layer so utilities (like inputs' own focus ring) win. */
+@layer base {
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
 }
 
 @utility btn {
@@ -110,7 +113,7 @@ body {
 
 @utility input {
   @apply h-8 w-full rounded-md border border-line bg-surface px-2.5 text-[13px] text-fg placeholder:text-muted
-    outline-none focus:border-accent focus:ring-2 focus:ring-accent/20;
+    outline-none focus:border-accent focus:ring-2 focus:ring-accent/20 focus-visible:outline-none;
 }
 
 @utility card {

@@ -40,7 +40,8 @@ pub fn download_dir(input: &str) -> Result<PathBuf, DaemonError> {
     Ok(dir)
 }
 
-/// Existing, readable folders, without duplicates.
+/// Existing, readable folders, without duplicates. A folder inside another
+/// shared folder is dropped: it's shared through the outer one already.
 pub fn share_dirs(inputs: &[String]) -> Result<Vec<PathBuf>, DaemonError> {
     let mut dirs: Vec<PathBuf> = Vec::with_capacity(inputs.len());
     for input in inputs {
@@ -53,7 +54,12 @@ pub fn share_dirs(inputs: &[String]) -> Result<Vec<PathBuf>, DaemonError> {
             dirs.push(dir);
         }
     }
-    Ok(dirs)
+    let outer: Vec<PathBuf> = dirs
+        .iter()
+        .filter(|d| !dirs.iter().any(|other| other != *d && d.starts_with(other)))
+        .cloned()
+        .collect();
+    Ok(outer)
 }
 
 /// The visible subfolders of `path` (the home directory by default).
@@ -115,6 +121,29 @@ mod tests {
         let missing = tmp.path().join("nope").to_str().unwrap().to_owned();
         let m = music.to_str().unwrap().to_owned();
         assert!(share_dirs(&[m, missing]).is_err());
+    }
+
+    #[test]
+    fn nested_share_dirs_collapse_into_the_outer_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let music = tmp.path().join("Music");
+        let album = music.join("Album");
+        let other = tmp.path().join("Other");
+        for dir in [&album, &other] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let s = |p: &Path| p.to_str().unwrap().to_owned();
+        assert_eq!(
+            share_dirs(&[s(&album), s(&music), s(&other)]).unwrap(),
+            [music.clone(), other.clone()]
+        );
+        // "Music2" is not inside "Music".
+        let music2 = tmp.path().join("Music2");
+        fs::create_dir(&music2).unwrap();
+        assert_eq!(
+            share_dirs(&[s(&music), s(&music2)]).unwrap(),
+            [music, music2]
+        );
     }
 
     #[test]

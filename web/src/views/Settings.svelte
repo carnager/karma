@@ -23,14 +23,20 @@
     }
   }
 
-  function pick(path: string) {
-    if (!settings) return;
-    if (picking === "download") {
-      void save({ download_directory: path }, "Download folder saved");
-    } else if (picking === "share") {
-      if (settings.share_directories.includes(path)) return;
-      void save({ share_directories: [...settings.share_directories, path] }, "Shared folder added");
-    }
+  function pickDownload(path: string) {
+    void save({ download_directory: path }, "Download folder saved");
+  }
+
+  function pickShares(paths: string[]) {
+    void save({ share_directories: paths }, "Shared folders saved");
+  }
+
+  /** Where the share picker opens: next to the first shared folder. */
+  function shareStart(dirs: string[]): string | undefined {
+    const first = dirs[0];
+    if (!first) return undefined;
+    const cut = first.lastIndexOf("/");
+    return cut > 0 ? first.slice(0, cut) : "/";
   }
 
   function removeShare(path: string) {
@@ -79,7 +85,7 @@
           <p class="mt-0.5 text-[13px] text-muted">What other users can browse and download from you.</p>
         </div>
         <button class="btn-outline" disabled={saving} onclick={() => (picking = "share")}>
-          <Icon name="plus" size={14} />Add folder
+          <Icon name="plus" size={14} />Choose folders…
         </button>
       </div>
       {#if !settings.sharing_active}
@@ -106,13 +112,22 @@
   {/if}
 </div>
 
-{#if picking && settings}
+{#if picking === "download" && settings}
   <FolderPicker
-    title={picking === "download" ? "Download folder" : "Add a shared folder"}
-    start={picking === "download" ? settings.download_directory : undefined}
-    confirm={picking === "download" ? "Use this folder" : "Share this folder"}
-    allowNew={picking === "download"}
-    onpick={pick}
+    title="Download folder"
+    start={settings.download_directory}
+    confirm="Use this folder"
+    allowNew
+    onpick={pickDownload}
+    onclose={() => (picking = null)}
+  />
+{:else if picking === "share" && settings}
+  <FolderPicker
+    title="Shared folders"
+    start={shareStart(settings.share_directories)}
+    confirm="Save"
+    selected={settings.share_directories}
+    onpickmany={pickShares}
     onclose={() => (picking = null)}
   />
 {/if}
