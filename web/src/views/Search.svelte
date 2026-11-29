@@ -13,6 +13,8 @@
   let filter = $state("");
   let format = $state<"all" | "lossless" | "lossy">("all");
   let minBitrate = $state(0);
+  let minSampleRate = $state(0);
+  let minBitDepth = $state(0);
   let freeOnly = $state(false);
   let sort = $state<Sort>("best");
   let shown = $state(PAGE);
@@ -33,6 +35,8 @@
     void filter;
     void format;
     void minBitrate;
+    void minSampleRate;
+    void minBitDepth;
     void freeOnly;
     void sort;
     shown = PAGE;
@@ -46,7 +50,13 @@
       if (freeOnly && !f.slotFree) return false;
       if (format === "lossless" && !f.quality?.lossless) return false;
       if (format === "lossy" && (!f.quality || f.quality.lossless)) return false;
-      if (minBitrate && !f.quality?.lossless && (f.quality?.bitrate ?? 0) < minBitrate) return false;
+      // Quality filters belong to one kind of format each, and only show
+      // with that format selected. Unknown values don't pass.
+      if (format === "lossy" && minBitrate && (f.quality?.bitrate ?? 0) < minBitrate) return false;
+      if (format === "lossless") {
+        if (minSampleRate && (f.quality?.sampleRate ?? 0) < minSampleRate) return false;
+        if (minBitDepth && (f.quality?.bitDepth ?? 0) < minBitDepth) return false;
+      }
       if (words.length) {
         const haystack = `${f.username} ${f.path} ${f.files.map((x) => x.path).join(" ")}`.toLowerCase();
         if (!words.every((w) => haystack.includes(w))) return false;
@@ -140,12 +150,30 @@
           >
         {/each}
       </div>
-      <select class="input w-auto" aria-label="Minimum bitrate" bind:value={minBitrate}>
-        <option value={0}>Any bitrate</option>
-        <option value={192}>192+ kbps</option>
-        <option value={256}>256+ kbps</option>
-        <option value={320}>320 kbps</option>
-      </select>
+      {#if format === "lossy"}
+        <select class="input w-auto" aria-label="Minimum bitrate" bind:value={minBitrate}>
+          <option value={0}>Any bitrate</option>
+          <option value={128}>128+ kbps</option>
+          <option value={192}>192+ kbps</option>
+          <option value={256}>256+ kbps</option>
+          <option value={320}>320 kbps</option>
+        </select>
+      {:else if format === "lossless"}
+        <select class="input w-auto" aria-label="Minimum sample rate" bind:value={minSampleRate}>
+          <option value={0}>Any sample rate</option>
+          <option value={44100}>44.1+ kHz</option>
+          <option value={48000}>48+ kHz</option>
+          <option value={88200}>88.2+ kHz</option>
+          <option value={96000}>96+ kHz</option>
+          <option value={176400}>176.4+ kHz</option>
+          <option value={192000}>192 kHz</option>
+        </select>
+        <select class="input w-auto" aria-label="Minimum bit depth" bind:value={minBitDepth}>
+          <option value={0}>Any bit depth</option>
+          <option value={16}>16+ bit</option>
+          <option value={24}>24 bit</option>
+        </select>
+      {/if}
       <label class="flex h-8 cursor-pointer items-center gap-2 rounded-md border border-line bg-surface px-2.5 text-[13px]">
         <input type="checkbox" class="accent-[var(--accent)]" bind:checked={freeOnly} />
         Free slot

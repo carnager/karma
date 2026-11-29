@@ -79,6 +79,16 @@ export interface Quality {
   lossless: boolean;
   /** Lowest bitrate among lossy files, for filtering. */
   bitrate: number | null;
+  /** Lowest sample rate (Hz) among lossless files, for filtering. */
+  sampleRate: number | null;
+  /** Lowest bit depth among lossless files, for filtering. */
+  bitDepth: number | null;
+}
+
+/** The lowest known value, or null if no file reports it. */
+function lowest(values: (number | null | undefined)[]): number | null {
+  const known = values.filter((v): v is number => v != null && v > 0);
+  return known.length ? Math.min(...known) : null;
 }
 
 /** A short quality label for a set of files, e.g. "FLAC 24/96" or "MP3 320". */
@@ -94,14 +104,21 @@ export function quality(files: File[]): Quality | null {
     const depth = Math.max(...ofFormat.map((f) => f.bit_depth ?? 0));
     const rate = Math.max(...ofFormat.map((f) => f.sample_rate ?? 0));
     const detail = depth && rate ? ` ${depth}/${trimRate(rate)}` : "";
-    return { label: format + detail, lossless: true, bitrate: null };
+    return {
+      label: format + detail,
+      lossless: true,
+      bitrate: null,
+      sampleRate: lowest(ofFormat.map((f) => f.sample_rate)),
+      bitDepth: lowest(ofFormat.map((f) => f.bit_depth)),
+    };
   }
   const rates = ofFormat.map((f) => f.bitrate).filter((b): b is number => b != null && b > 0);
-  if (rates.length === 0) return { label: format, lossless: false, bitrate: null };
+  const lossy = { lossless: false, sampleRate: null, bitDepth: null };
+  if (rates.length === 0) return { label: format, bitrate: null, ...lossy };
   const min = Math.min(...rates);
   const vbr = ofFormat.some((f) => f.vbr) || new Set(rates).size > 1;
   const shown = vbr ? Math.round(rates.reduce((a, b) => a + b, 0) / rates.length) : min;
-  return { label: `${format} ${vbr ? "~" : ""}${shown}`, lossless: false, bitrate: min };
+  return { label: `${format} ${vbr ? "~" : ""}${shown}`, bitrate: min, ...lossy };
 }
 
 function trimRate(hz: number): string {
