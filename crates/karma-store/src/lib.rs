@@ -199,6 +199,10 @@ impl From<&DownloadState> for StateRow {
         row.state = match state {
             DownloadState::Waiting => "waiting",
             DownloadState::Offline => "offline",
+            DownloadState::Unreachable { reason } => {
+                row.reason = Some(reason.clone());
+                "unreachable"
+            }
             DownloadState::Connecting => "connecting",
             DownloadState::Queued { place } => {
                 row.place = place.map(i64::from);
@@ -238,6 +242,9 @@ fn read_download(row: &Row<'_>) -> rusqlite::Result<StoredDownload> {
     let state = match state.as_str() {
         "waiting" => DownloadState::Waiting,
         "offline" => DownloadState::Offline,
+        "unreachable" => DownloadState::Unreachable {
+            reason: row.get::<_, Option<String>>("reason")?.unwrap_or_default(),
+        },
         "connecting" => DownloadState::Connecting,
         "queued" => DownloadState::Queued {
             place: row
@@ -325,6 +332,9 @@ mod tests {
         for state in [
             DownloadState::Waiting,
             DownloadState::Offline,
+            DownloadState::Unreachable {
+                reason: "timed out".into(),
+            },
             DownloadState::Connecting,
             DownloadState::Queued { place: None },
             DownloadState::Queued { place: Some(7) },

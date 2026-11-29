@@ -52,7 +52,8 @@ cargo run -p karma-core --example download -- --list
 
 The queue lives in `~/.local/state/karma/karma.db` (`$XDG_STATE_HOME`). Downloads from users who are
 offline wait (without taking a download slot) and continue when the server
-reports them back online.
+reports them back online. Users who are online but unreachable are retried
+with growing pauses (1, 2, 4, 8, then every 15 minutes; 10 attempts).
 
 ## Configuration
 

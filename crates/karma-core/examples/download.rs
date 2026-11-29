@@ -64,6 +64,7 @@ fn describe(state: &DownloadState) -> String {
     match state {
         DownloadState::Waiting => "waiting".into(),
         DownloadState::Offline => "user offline; waiting for them to return".into(),
+        DownloadState::Unreachable { reason } => format!("unreachable ({reason}); retrying later"),
         DownloadState::Connecting => "connecting".into(),
         DownloadState::Queued { place: None } => "queued".into(),
         DownloadState::Queued { place: Some(p) } => format!("queued, place {p}"),

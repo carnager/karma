@@ -48,6 +48,11 @@ pub struct ClientConfig {
     pub max_peer_connections: usize,
     /// Files reported per search; later results are dropped.
     pub max_search_results: usize,
+    /// First wait before trying an unreachable peer again; it doubles with
+    /// every failure, up to fifteen times this.
+    pub retry_delay: Duration,
+    /// Connection attempts per download before it fails for good.
+    pub max_connect_attempts: u32,
 }
 
 impl Default for ClientConfig {
@@ -56,6 +61,8 @@ impl Default for ClientConfig {
             max_active_downloads: 50,
             max_peer_connections: 500,
             max_search_results: 5000,
+            retry_delay: Duration::from_secs(60),
+            max_connect_attempts: 10,
         }
     }
 }
@@ -77,6 +84,10 @@ pub enum DownloadState {
     Waiting,
     /// The user is offline; the download resumes when they return.
     Offline,
+    /// The user is online but couldn't be reached; we'll try again.
+    Unreachable {
+        reason: String,
+    },
     /// Reaching the peer to ask for the file.
     Connecting,
     /// The peer has our request; `place` once it tells us.
@@ -113,7 +124,11 @@ impl DownloadState {
     /// Whether the download occupies one of our active slots.
     #[must_use]
     pub fn is_active(&self) -> bool {
-        !self.is_finished() && !matches!(self, Self::Waiting | Self::Offline)
+        !self.is_finished()
+            && !matches!(
+                self,
+                Self::Waiting | Self::Offline | Self::Unreachable { .. }
+            )
     }
 }
 
@@ -277,6 +292,10 @@ enum Internal {
         id: DownloadId,
         result: Result<PathBuf, String>,
     },
+    /// Time to try an unreachable peer again.
+    Retry {
+        id: DownloadId,
+    },
     FileTimeout {
         id: DownloadId,
         token: u32,
@@ -312,6 +331,8 @@ struct Download {
     token: Option<u32>,
     task: Option<AbortHandle>,
     retries: u32,
+    /// Failed connection attempts in a row.
+    connect_failures: u32,
 }
 
 struct Actor {
@@ -441,6 +462,7 @@ impl Actor {
                         token: None,
                         task: None,
                         retries: 0,
+                        connect_failures: 0,
                     },
                 );
                 self.emit_download(id).await;
@@ -532,7 +554,14 @@ impl Actor {
                             self.offline.insert(username.clone());
                             DownloadState::Offline
                         }
-                        ConnectFailure::Failed(reason) => DownloadState::Failed { reason },
+                        ConnectFailure::Failed(reason) => {
+                            for id in
+                                self.downloads_of(&username, |s| *s == DownloadState::Connecting)
+                            {
+                                self.unreachable(id, reason.clone()).await;
+                            }
+                            return;
+                        }
                     };
                     for id in self.downloads_of(&username, |s| *s == DownloadState::Connecting) {
                         self.set_state(id, state.clone()).await;
@@ -580,6 +609,16 @@ impl Actor {
                     Err(reason) => self.retry_or_fail(id, reason).await,
                 }
             }
+            Internal::Retry { id } => {
+                let unreachable = self
+                    .downloads
+                    .get(&id)
+                    .is_some_and(|d| matches!(d.state, DownloadState::Unreachable { .. }));
+                if unreachable {
+                    self.set_state(id, DownloadState::Waiting).await;
+                    self.queue_changed = true;
+                }
+            }
             Internal::FileTimeout { id, token } => {
                 if let Some(download) = self.downloads.get(&id)
                     && download.token == Some(token)
@@ -590,6 +629,28 @@ impl Actor {
                 }
             }
         }
+    }
+
+    /// The peer couldn't be reached: try again later, or give up after too
+    /// many attempts.
+    async fn unreachable(&mut self, id: DownloadId, reason: String) {
+        let Some(download) = self.downloads.get_mut(&id) else {
+            return;
+        };
+        download.connect_failures += 1;
+        let failures = download.connect_failures;
+        if failures >= self.config.max_connect_attempts {
+            return self.set_state(id, DownloadState::Failed { reason }).await;
+        }
+        let delay = retry_delay(self.config.retry_delay, failures);
+        debug!(id, reason, ?delay, "peer unreachable; retrying later");
+        let internal = self.internal_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = internal.send(Internal::Retry { id });
+        });
+        self.set_state(id, DownloadState::Unreachable { reason })
+            .await;
     }
 
     /// Queues the file again, keeping what we have, or gives up.
@@ -820,6 +881,7 @@ impl Actor {
                     DownloadState::Waiting
                         | DownloadState::Connecting
                         | DownloadState::Queued { .. }
+                        | DownloadState::Unreachable { .. }
                 )
             };
             for id in self.downloads_of(username, waiting) {
@@ -977,10 +1039,23 @@ impl Actor {
         }
         // Requests waiting for this peer are now with it.
         for id in self.downloads_of(&username, |s| *s == DownloadState::Connecting) {
+            if let Some(download) = self.downloads.get_mut(&id) {
+                download.connect_failures = 0;
+            }
             self.set_state(id, DownloadState::Queued { place: None })
                 .await;
         }
     }
+}
+
+/// The wait before the next attempt after `failures` failed ones: `base`,
+/// doubling each time, capped at fifteen times `base`.
+fn retry_delay(base: Duration, failures: u32) -> Duration {
+    let factor = 1u32
+        .checked_shl(failures.saturating_sub(1))
+        .unwrap_or(u32::MAX)
+        .min(15);
+    base * factor
 }
 
 /// Pumps one peer connection: writes what the actor sends, reads what the
@@ -1034,4 +1109,21 @@ async fn run_link(
         }
     }
     let _ = internal.send(Internal::LinkClosed { username, link });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_delays_back_off_and_cap() {
+        let minutes: Vec<u64> = (1..=7)
+            .map(|n| retry_delay(Duration::from_secs(60), n).as_secs() / 60)
+            .collect();
+        assert_eq!(minutes, [1, 2, 4, 8, 15, 15, 15]);
+        assert_eq!(
+            retry_delay(Duration::from_secs(1), 40),
+            Duration::from_secs(15)
+        );
+    }
 }
