@@ -124,3 +124,10 @@ body {
 @utility num {
   @apply tabular-nums;
 }
+
+/* Cuts long paths at the start, keeping their informative end in view. The
+   marks keep a leading "/" on the left. */
+@utility truncate-start {
+  @apply overflow-hidden text-ellipsis whitespace-nowrap text-left;
+  direction: rtl;
+}

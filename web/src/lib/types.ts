@@ -16,3 +16,6 @@ export type UserInfo = Schemas["UserInfo"];
 export type Shares = Schemas["Shares"];
 export type Folder = Schemas["Folder"];
 export type Removed = Schemas["Removed"];
+export type Settings = Schemas["Settings"];
+export type SettingsUpdate = Schemas["SettingsUpdate"];
+export type DirListing = Schemas["DirListing"];

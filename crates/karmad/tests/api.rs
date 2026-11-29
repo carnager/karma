@@ -36,6 +36,8 @@ fn config(server: SocketAddr, download_dir: &std::path::Path) -> DaemonConfig {
         },
         client: ClientConfig::default(),
         download_dir: download_dir.to_owned(),
+        share_dirs: Vec::new(),
+        config_path: None,
     }
 }
 
@@ -582,4 +584,94 @@ async fn serves_the_web_ui_next_to_the_api() {
         get("/api/v1/status").await.status(),
         StatusCode::UNAUTHORIZED
     );
+}
+
+#[tokio::test]
+async fn settings_are_checked_saved_and_applied() {
+    let server = FakeServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    std::fs::write(&config_path, karma_config::EXAMPLE).unwrap();
+    let music = dir.path().join("Music");
+    std::fs::create_dir(&music).unwrap();
+
+    let mut config = config(server.addr, &dir.path().join("dl"));
+    config.config_path = Some(config_path.clone());
+    let daemon = Daemon::new(config, Store::open_in_memory().unwrap());
+    daemon.spawn();
+    wait_for(&daemon, "connected").await;
+    let router = api::router(daemon.clone(), TOKEN);
+
+    let (_, settings) = authed(&router, "GET", "/api/v1/settings", None).await;
+    assert_eq!(settings["share_directories"], json!([]));
+    assert_eq!(settings["sharing_active"], false);
+
+    // Bad input changes nothing.
+    for bad in [
+        json!({"download_directory": "relative/path"}),
+        json!({"share_directories": [dir.path().join("missing")]}),
+    ] {
+        let (status, _) = authed(&router, "PUT", "/api/v1/settings", Some(bad)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    let new_dl = dir.path().join("new/downloads");
+    let (status, settings) = authed(
+        &router,
+        "PUT",
+        "/api/v1/settings",
+        Some(json!({"download_directory": new_dl, "share_directories": [music, music]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(settings["download_directory"], new_dl.to_str().unwrap());
+    assert_eq!(
+        settings["share_directories"],
+        json!([music.to_str().unwrap()])
+    );
+    assert!(new_dl.is_dir(), "download folder created");
+
+    // Saved to the config file…
+    let saved = karma_config::Config::load(&config_path).unwrap();
+    assert_eq!(saved.downloads.directory().unwrap(), new_dl);
+    assert_eq!(
+        saved.shares.directories().unwrap(),
+        std::slice::from_ref(&music)
+    );
+    // …and used by new downloads.
+    let (_, added) = authed(
+        &router,
+        "POST",
+        "/api/v1/downloads",
+        Some(json!({"username": "alice", "files": ["Music\\Album\\01.flac"]})),
+    )
+    .await;
+    assert_eq!(
+        added[0]["directory"],
+        new_dl.join("Album").to_str().unwrap()
+    );
+
+    // Only what was sent changes.
+    let (_, settings) = authed(
+        &router,
+        "PUT",
+        "/api/v1/settings",
+        Some(json!({"share_directories": []})),
+    )
+    .await;
+    assert_eq!(settings["download_directory"], new_dl.to_str().unwrap());
+    assert_eq!(settings["share_directories"], json!([]));
+}
+
+#[tokio::test]
+async fn lists_directories() {
+    let h = connected().await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("Music")).unwrap();
+    let uri = format!("/api/v1/directories?path={}", dir.path().display());
+    let (status, listing) = authed(&h.router, "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listing["directories"], json!(["Music"]));
+    let (status, _) = authed(&h.router, "GET", "/api/v1/directories?path=relative", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

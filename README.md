@@ -77,6 +77,8 @@ is public.
 | `DELETE /downloads?state=finished` | forget finished (or `completed`, `failed`, `cancelled`) downloads |
 | `POST /downloads/{id}/retry` | start a failed or cancelled download again |
 | `GET /users/{name}/info`, `/picture`, `/shares` | ask a user about themselves, browse their files |
+| `GET/PUT /settings` | download and shared folders; saved to the config file |
+| `GET /directories?path=` | subfolders on the daemon's machine, for picking folders remotely |
 | `GET /events` | WebSocket of JSON events: status, downloads, search results |
 
 ```sh

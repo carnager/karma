@@ -4,12 +4,15 @@
 import { SvelteMap } from "svelte/reactivity";
 import { ApiError, configure, eventsUrl, loadToken, request, saveToken } from "./api";
 import type {
+  DirListing,
   Download,
   Event,
   Removed,
   Search,
   SearchResult,
   SearchResults,
+  Settings,
+  SettingsUpdate,
   Shares,
   Status,
   UserInfo,
@@ -27,6 +30,7 @@ interface Rate {
 class Karma {
   token = $state<string | null>(loadToken());
   status = $state<Status | null>(null);
+  settings = $state<Settings | null>(null);
   socket = $state<SocketState>("closed");
   downloads = new SvelteMap<number, Download>();
   /** Current download speed per transferring download. */
@@ -73,12 +77,14 @@ class Karma {
 
   async refresh(): Promise<void> {
     try {
-      const [status, downloads, searches] = await Promise.all([
+      const [status, downloads, searches, settings] = await Promise.all([
         request<Status>("GET", "/status"),
         request<Download[]>("GET", "/downloads"),
         request<Search[]>("GET", "/searches"),
+        request<Settings>("GET", "/settings"),
       ]);
       this.status = status;
+      this.settings = settings;
       this.downloads.clear();
       for (const d of downloads) this.downloads.set(d.id, d);
       this.searches = searches;
@@ -127,6 +133,11 @@ class Karma {
       case "status": {
         const { type: _, ...status } = event;
         this.status = status;
+        break;
+      }
+      case "settings": {
+        const { type: _, ...settings } = event;
+        this.settings = settings;
         break;
       }
       case "download": {
@@ -272,6 +283,16 @@ class Karma {
     } catch (e) {
       this.fail(e);
     }
+  }
+
+  /** Saves settings; throws with the daemon's reason if they're refused. */
+  async updateSettings(update: SettingsUpdate): Promise<void> {
+    this.settings = await request<Settings>("PUT", "/settings", update);
+  }
+
+  listDirectories(path?: string): Promise<DirListing> {
+    const query = path ? `?path=${encodeURIComponent(path)}` : "";
+    return request<DirListing>("GET", `/directories${query}`);
   }
 
   browse(username: string): Promise<Shares> {

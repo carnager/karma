@@ -7,6 +7,7 @@
 pub mod api;
 mod convert;
 pub mod daemon;
+mod settings;
 pub mod token;
 pub mod ui;
 

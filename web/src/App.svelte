@@ -5,17 +5,18 @@
   import Browse from "./views/Browse.svelte";
   import Login from "./views/Login.svelte";
   import Search from "./views/Search.svelte";
+  import Settings from "./views/Settings.svelte";
   import Transfers from "./views/Transfers.svelte";
 
   interface Route {
-    view: "search" | "transfers" | "browse";
+    view: "search" | "transfers" | "browse" | "settings";
     arg: string | null;
   }
 
   function parse(hash: string): Route {
     const [, view, arg] = hash.replace(/^#\/?/, "").match(/^([^/]*)\/?(.*)$/) ?? [];
     const decoded = arg ? decodeURIComponent(arg) : null;
-    if (view === "transfers") return { view, arg: null };
+    if (view === "transfers" || view === "settings") return { view, arg: null };
     if (view === "browse") return { view, arg: decoded };
     return { view: "search", arg: decoded };
   }
@@ -38,6 +39,8 @@
   <main>
     {#if route.view === "transfers"}
       <Transfers />
+    {:else if route.view === "settings"}
+      <Settings />
     {:else if route.view === "browse"}
       <Browse username={route.arg} />
     {:else}

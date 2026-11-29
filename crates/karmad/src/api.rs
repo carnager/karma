@@ -10,8 +10,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use karma_api::{
-    ApiError, Connection, Download, DownloadState, Event, File, Folder, NewDownloads, NewSearch,
-    Removed, Search, SearchResult, SearchResults, Shares, Status, UserInfo,
+    ApiError, Connection, DirListing, Download, DownloadState, Event, File, Folder, NewDownloads,
+    NewSearch, Removed, Search, SearchResult, SearchResults, Settings, SettingsUpdate, Shares,
+    Status, UserInfo,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -50,6 +51,8 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
         .route("/users/{username}/info", get(user_info))
         .route("/users/{username}/picture", get(user_picture))
         .route("/users/{username}/shares", get(user_shares))
+        .route("/settings", get(get_settings).put(update_settings))
+        .route("/directories", get(list_directories))
         .route("/events", get(events))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
     let api = Router::new()
@@ -83,6 +86,9 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
         user_info,
         user_picture,
         user_shares,
+        get_settings,
+        update_settings,
+        list_directories,
         events
     ),
     components(schemas(
@@ -101,6 +107,9 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
         Shares,
         Folder,
         Removed,
+        Settings,
+        SettingsUpdate,
+        DirListing,
         ApiError
     )),
     modifiers(&BearerAuth),
@@ -412,6 +421,51 @@ async fn user_shares(
     Path(username): Path<String>,
 ) -> Result<Json<Shares>, DaemonError> {
     state.daemon.shares(&username).await.map(Json)
+}
+
+/// The directories for downloads and shares.
+#[utoipa::path(get, path = "/api/v1/settings", responses((status = 200, body = Settings)))]
+async fn get_settings(State(state): State<AppState>) -> Json<Settings> {
+    Json(state.daemon.settings())
+}
+
+/// Change settings. They are checked (download folders are created, shared
+/// folders must exist), saved to the config file and applied at once.
+#[utoipa::path(
+    put,
+    path = "/api/v1/settings",
+    request_body = SettingsUpdate,
+    responses((status = 200, body = Settings), (status = 400, body = ApiError))
+)]
+async fn update_settings(
+    State(state): State<AppState>,
+    Json(update): Json<SettingsUpdate>,
+) -> Result<Json<Settings>, DaemonError> {
+    state.daemon.update_settings(&update).map(Json)
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+struct DirectoriesQuery {
+    /// Absolute path or `~/…`; the home directory if left out.
+    path: Option<String>,
+}
+
+/// Subfolders of a folder on the daemon's machine, to pick directories
+/// from a client on another machine.
+#[utoipa::path(
+    get,
+    path = "/api/v1/directories",
+    params(DirectoriesQuery),
+    responses((status = 200, body = DirListing), (status = 400, body = ApiError))
+)]
+async fn list_directories(
+    State(state): State<AppState>,
+    Query(query): Query<DirectoriesQuery>,
+) -> Result<Json<DirListing>, DaemonError> {
+    state
+        .daemon
+        .list_directories(query.path.as_deref())
+        .map(Json)
 }
 
 /// WebSocket of `Event`s as JSON text messages, starting with the current

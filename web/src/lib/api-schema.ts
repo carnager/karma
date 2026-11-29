@@ -24,6 +24,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/directories": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Subfolders of a folder on the daemon's machine, to pick directories
+         *     from a client on another machine.
+         */
+        get: operations["list_directories"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/downloads": {
         parameters: {
             query?: never;
@@ -145,6 +165,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The directories for downloads and shares. */
+        get: operations["get_settings"];
+        /**
+         * Change settings. They are checked (download folders are created, shared
+         *     folders must exist), saved to the config file and applied at once.
+         */
+        put: operations["update_settings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/status": {
         parameters: {
             query?: never;
@@ -238,6 +279,18 @@ export interface components {
             /** @enum {string} */
             state: "logged_in_elsewhere";
         };
+        /**
+         * @description The subfolders of a folder on the daemon's machine, for picking
+         *     directories remotely.
+         */
+        DirListing: {
+            /** @description Names of its subfolders, hidden ones left out, sorted. */
+            directories: string[];
+            /** @description Its parent, unless it's the root. */
+            parent?: string | null;
+            /** @description Absolute path of the listed folder. */
+            path: string;
+        };
         Download: {
             /** @description Local directory the file is saved in. */
             directory: string;
@@ -297,6 +350,9 @@ export interface components {
         Event: (components["schemas"]["Status"] & {
             /** @enum {string} */
             type: "status";
+        }) | (components["schemas"]["Settings"] & {
+            /** @enum {string} */
+            type: "settings";
         }) | (components["schemas"]["Download"] & {
             /** @enum {string} */
             type: "download";
@@ -398,6 +454,26 @@ export interface components {
             results: components["schemas"]["SearchResult"][];
             search: components["schemas"]["Search"];
         };
+        /**
+         * @description Settings that can be changed while the daemon runs. They are saved to
+         *     the config file.
+         */
+        Settings: {
+            /** @description Absolute path new downloads go to (in a subfolder per remote folder). */
+            download_directory: string;
+            /** @description Absolute paths of shared folders. */
+            share_directories: string[];
+            /** @description Whether the shared folders are offered to the network yet. */
+            sharing_active: boolean;
+        };
+        /**
+         * @description A change to the settings; fields left out stay as they are. Paths must
+         *     be absolute or start with `~/`.
+         */
+        SettingsUpdate: {
+            download_directory?: string | null;
+            share_directories?: string[] | null;
+        };
         /** @description A user's complete share listing. */
         Shares: {
             folders: components["schemas"]["Folder"][];
@@ -459,6 +535,36 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    list_directories: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Absolute path or `~/…`; the home directory if left out. */
+                path: string | null;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DirListing"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };
@@ -739,6 +845,56 @@ export interface operations {
                 content?: never;
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Settings"];
+                };
+            };
+        };
+    };
+    update_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SettingsUpdate"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Settings"];
+                };
+            };
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -19,7 +19,7 @@ use thiserror::Error;
 use tokio::sync::{Notify, broadcast, mpsc};
 use tracing::{info, warn};
 
-use crate::convert;
+use crate::{convert, settings};
 
 /// First pause before reconnecting; doubles up to [`MAX_RETRY_DELAY`].
 const FIRST_RETRY_DELAY: Duration = Duration::from_secs(5);
@@ -34,6 +34,16 @@ pub struct DaemonConfig {
     pub client: ClientConfig,
     /// Downloads go to a subfolder of this, named after the remote folder.
     pub download_dir: PathBuf,
+    /// Folders to share once sharing exists.
+    pub share_dirs: Vec<PathBuf>,
+    /// Where settings changes are saved; `None` keeps them in memory.
+    pub config_path: Option<PathBuf>,
+}
+
+/// The directories, changeable at runtime.
+struct Paths {
+    download: PathBuf,
+    shares: Vec<PathBuf>,
 }
 
 #[derive(Debug, Error)]
@@ -77,6 +87,7 @@ impl SearchEntry {
 
 pub struct Daemon {
     config: DaemonConfig,
+    paths: Mutex<Paths>,
     store: Mutex<Store>,
     client: Mutex<Option<Client>>,
     connection: Mutex<(api::Connection, Option<u16>)>,
@@ -116,8 +127,13 @@ impl Daemon {
     #[must_use]
     pub fn new(config: DaemonConfig, store: Store) -> Arc<Self> {
         let (events, _) = broadcast::channel(EVENT_BUFFER);
+        let paths = Paths {
+            download: config.download_dir.clone(),
+            shares: config.share_dirs.clone(),
+        };
         Arc::new(Self {
             config,
+            paths: Mutex::new(paths),
             store: Mutex::new(store),
             client: Mutex::new(None),
             connection: Mutex::new((api::Connection::Connecting, None)),
@@ -235,7 +251,7 @@ impl Daemon {
         let client = lock(&self.client).clone();
         let mut added = Vec::with_capacity(new.files.len());
         for path in new.files {
-            let mut directory = self.config.download_dir.clone();
+            let mut directory = lock(&self.paths).download.clone();
             if let Some(folder) = safe_folder_name(&path) {
                 directory.push(folder);
             }
@@ -325,6 +341,69 @@ impl Daemon {
         let download = convert::download(&stored);
         self.publish(api::Event::Download(download.clone()));
         Ok(download)
+    }
+
+    // --- settings ---
+
+    #[must_use]
+    pub fn settings(&self) -> api::Settings {
+        let paths = lock(&self.paths);
+        api::Settings {
+            download_directory: paths.download.display().to_string(),
+            share_directories: paths
+                .shares
+                .iter()
+                .map(|d| d.display().to_string())
+                .collect(),
+            sharing_active: false,
+        }
+    }
+
+    /// Checks, saves and applies new settings. New downloads use a new
+    /// download directory at once; queued ones keep theirs.
+    pub fn update_settings(
+        &self,
+        update: &api::SettingsUpdate,
+    ) -> Result<api::Settings, DaemonError> {
+        let download = update
+            .download_directory
+            .as_deref()
+            .map(settings::download_dir)
+            .transpose()?;
+        let shares = update
+            .share_directories
+            .as_deref()
+            .map(settings::share_dirs)
+            .transpose()?;
+
+        // Save first: if the file can't be written, nothing changes.
+        if let Some(config) = &self.config.config_path {
+            let saved = |e: karma_config::ConfigError| {
+                DaemonError::BadRequest(format!("could not save the settings: {e}"))
+            };
+            if let Some(dir) = &download {
+                karma_config::edit::set_download_directory(config, dir).map_err(saved)?;
+            }
+            if let Some(dirs) = &shares {
+                karma_config::edit::set_share_directories(config, dirs).map_err(saved)?;
+            }
+        }
+        {
+            let mut paths = lock(&self.paths);
+            if let Some(dir) = download {
+                paths.download = dir;
+            }
+            if let Some(dirs) = shares {
+                paths.shares = dirs;
+            }
+        }
+        let settings = self.settings();
+        self.publish(api::Event::Settings(settings.clone()));
+        Ok(settings)
+    }
+
+    pub fn list_directories(&self, path: Option<&str>) -> Result<api::DirListing, DaemonError> {
+        settings::list(path)
     }
 
     // --- users ---

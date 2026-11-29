@@ -27,6 +27,54 @@ pub struct Config {
     pub downloads: DownloadsConfig,
     #[serde(default)]
     pub api: ApiConfig,
+    #[serde(default)]
+    pub shares: SharesConfig,
+}
+
+/// Folders shared with the network.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharesConfig {
+    /// A leading `~/` means the home directory.
+    #[serde(default)]
+    directories: Vec<PathBuf>,
+}
+
+impl SharesConfig {
+    /// The shared folders, with `~/` expanded.
+    pub fn directories(&self) -> Result<Vec<PathBuf>, ConfigError> {
+        self.directories.iter().map(|d| expand_home(d)).collect()
+    }
+}
+
+/// Expands a leading `~` to the home directory.
+pub fn expand_home(path: &Path) -> Result<PathBuf, ConfigError> {
+    match path.strip_prefix("~") {
+        Ok(rest) => Ok(home()?.join(rest)),
+        Err(_) => Ok(path.to_owned()),
+    }
+}
+
+/// Writes paths under the home directory as `~/…`, as people would.
+#[must_use]
+pub fn collapse_home(path: &Path) -> String {
+    if let Ok(home) = home()
+        && let Ok(rest) = path.strip_prefix(&home)
+    {
+        return if rest.as_os_str().is_empty() {
+            "~".to_owned()
+        } else {
+            format!("~/{}", rest.display())
+        };
+    }
+    path.display().to_string()
+}
+
+fn home() -> Result<PathBuf, ConfigError> {
+    env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .ok_or(ConfigError::NoHomeDir)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -76,16 +124,8 @@ fn default_max_active_downloads() -> usize {
 impl DownloadsConfig {
     /// The configured download directory, or `~/Downloads/karma`.
     pub fn directory(&self) -> Result<PathBuf, ConfigError> {
-        let home = || {
-            env::var_os("HOME")
-                .map(PathBuf::from)
-                .ok_or(ConfigError::NoHomeDir)
-        };
         match &self.directory {
-            Some(dir) => match dir.strip_prefix("~") {
-                Ok(rest) => Ok(home()?.join(rest)),
-                Err(_) => Ok(dir.clone()),
-            },
+            Some(dir) => expand_home(dir),
             None => Ok(home()?.join("Downloads").join("karma")),
         }
     }
@@ -165,6 +205,8 @@ pub enum ConfigError {
     NoConfigDir,
     #[error("HOME is not set")]
     NoHomeDir,
+    #[error("could not write {}: {source}", path.display())]
+    Write { path: PathBuf, source: io::Error },
 }
 
 impl Config {
@@ -205,6 +247,72 @@ impl Config {
 
     fn validate(&self) -> Result<(), ConfigError> {
         self.soulseek.validate()
+    }
+}
+
+/// Changes the config file in place, keeping its comments and layout.
+pub mod edit {
+    use std::fs;
+    use std::io::Write as _;
+    use std::path::{Path, PathBuf};
+
+    use toml_edit::{Array, DocumentMut, Item, Table, value};
+
+    use super::{Config, ConfigError, collapse_home};
+
+    /// Sets `[downloads] directory`.
+    pub fn set_download_directory(config: &Path, dir: &Path) -> Result<(), ConfigError> {
+        update(config, |doc| {
+            table(doc, "downloads")["directory"] = value(collapse_home(dir));
+        })
+    }
+
+    /// Sets `[shares] directories`.
+    pub fn set_share_directories(config: &Path, dirs: &[PathBuf]) -> Result<(), ConfigError> {
+        update(config, |doc| {
+            let mut array: Array = dirs.iter().map(|d| collapse_home(d)).collect();
+            if array.len() > 1 {
+                for item in array.iter_mut() {
+                    item.decor_mut().set_prefix("\n    ");
+                }
+                array.set_trailing(",\n");
+            }
+            table(doc, "shares")["directories"] = value(array);
+        })
+    }
+
+    fn table<'a>(doc: &'a mut DocumentMut, name: &str) -> &'a mut Table {
+        let item = doc.entry(name).or_insert_with(|| Item::Table(Table::new()));
+        if !item.is_table() {
+            *item = Item::Table(Table::new());
+        }
+        item.as_table_mut().expect("just made it a table")
+    }
+
+    /// Reads, edits, checks and atomically rewrites the file, keeping its
+    /// permissions (it may hold a password).
+    fn update(path: &Path, change: impl FnOnce(&mut DocumentMut)) -> Result<(), ConfigError> {
+        let write_err = |source| ConfigError::Write {
+            path: path.to_owned(),
+            source,
+        };
+        let text = fs::read_to_string(path).map_err(write_err)?;
+        let mut doc: DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
+            ConfigError::Invalid(format!("{} no longer parses: {e}", path.display()))
+        })?;
+        change(&mut doc);
+        let new = doc.to_string();
+        // Never write a file the daemon couldn't start with.
+        new.parse::<Config>()?;
+
+        let tmp = path.with_extension("toml.tmp");
+        let permissions = fs::metadata(path).map_err(write_err)?.permissions();
+        let mut file = fs::File::create(&tmp).map_err(write_err)?;
+        fs::set_permissions(&tmp, permissions).map_err(write_err)?;
+        file.write_all(new.as_bytes()).map_err(write_err)?;
+        file.sync_all().map_err(write_err)?;
+        drop(file);
+        fs::rename(&tmp, path).map_err(write_err)
     }
 }
 
@@ -338,6 +446,76 @@ mod tests {
             dir("[downloads]\ndirectory = \"/srv/dl\"\n"),
             PathBuf::from("/srv/dl")
         );
+    }
+
+    #[test]
+    fn share_directories_expand_home() {
+        let home = PathBuf::from(env::var_os("HOME").unwrap());
+        let text = "[soulseek]\nusername = \"me\"\npassword = \"x\"\n[shares]\ndirectories = [\"~/Music\", \"/srv/media\"]\n";
+        assert_eq!(
+            parse(text).unwrap().shares.directories().unwrap(),
+            [home.join("Music"), PathBuf::from("/srv/media")]
+        );
+        assert_eq!(
+            parse(EXAMPLE).unwrap().shares.directories().unwrap(),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    #[test]
+    fn edits_keep_comments_and_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, EXAMPLE).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let home = PathBuf::from(env::var_os("HOME").unwrap());
+
+        edit::set_download_directory(&path, &home.join("Music/incoming")).unwrap();
+        edit::set_share_directories(&path, &[home.join("Music"), PathBuf::from("/srv/flac")])
+            .unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("# Your existing Soulseek account."),
+            "comments kept"
+        );
+        assert!(text.contains("directory = \"~/Music/incoming\""), "{text}");
+        let config = Config::load(&path).unwrap();
+        assert_eq!(
+            config.downloads.directory().unwrap(),
+            home.join("Music/incoming")
+        );
+        assert_eq!(
+            config.shares.directories().unwrap(),
+            [home.join("Music"), PathBuf::from("/srv/flac")]
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // Editing again replaces, not appends.
+        edit::set_share_directories(&path, &[]).unwrap();
+        assert_eq!(
+            Config::load(&path).unwrap().shares.directories().unwrap(),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    #[test]
+    fn collapses_home() {
+        let home = PathBuf::from(env::var_os("HOME").unwrap());
+        assert_eq!(collapse_home(&home.join("Music")), "~/Music");
+        assert_eq!(collapse_home(&home), "~");
+        assert_eq!(collapse_home(Path::new("/srv/x")), "/srv/x");
     }
 
     #[test]

@@ -196,12 +196,46 @@ pub struct Removed {
     pub ids: Vec<u64>,
 }
 
+/// Settings that can be changed while the daemon runs. They are saved to
+/// the config file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Settings {
+    /// Absolute path new downloads go to (in a subfolder per remote folder).
+    pub download_directory: String,
+    /// Absolute paths of shared folders.
+    pub share_directories: Vec<String>,
+    /// Whether the shared folders are offered to the network yet.
+    pub sharing_active: bool,
+}
+
+/// A change to the settings; fields left out stay as they are. Paths must
+/// be absolute or start with `~/`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SettingsUpdate {
+    pub download_directory: Option<String>,
+    pub share_directories: Option<Vec<String>>,
+}
+
+/// The subfolders of a folder on the daemon's machine, for picking
+/// directories remotely.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DirListing {
+    /// Absolute path of the listed folder.
+    pub path: String,
+    /// Its parent, unless it's the root.
+    pub parent: Option<String>,
+    /// Names of its subfolders, hidden ones left out, sorted.
+    pub directories: Vec<String>,
+}
+
 /// Something that happened, pushed over the WebSocket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     /// The daemon's status changed. Also sent first on every new socket.
     Status(Status),
+    /// The settings changed.
+    Settings(Settings),
     /// A download was added or changed.
     Download(Download),
     /// A download was removed from the list.

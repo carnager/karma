@@ -32,6 +32,11 @@ password = "your-password"
 # How many downloads are requested from peers at once; the rest wait.
 # max_active = 50
 
+[shares]
+# Folders shared with other users. (Sharing isn't implemented yet; Karma
+# keeps the list for when it is.)
+# directories = ["~/Music"]
+
 [api]
 # Where karmad's HTTP API (and later the web UI) listens. Keep it on
 # 127.0.0.1 unless you put it behind a TLS proxy: every request needs the

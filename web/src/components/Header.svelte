@@ -62,6 +62,15 @@
         <span class="size-2 shrink-0 rounded-full {indicator.dot}"></span>
         <span class="truncate">{indicator.text}</span>
       </span>
+      <a
+        href="#/settings"
+        class="icon-btn {view === 'settings' ? 'bg-surface-2 text-fg' : ''}"
+        aria-label="Settings"
+        title="Settings"
+        aria-current={view === "settings" ? "page" : undefined}
+      >
+        <Icon name="settings" size={16} />
+      </a>
       {#if canReconnect}
         <button class="btn-outline h-7 px-2" onclick={() => karma.reconnect()}>
           <Icon name="plug" size={14} />

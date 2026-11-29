@@ -114,6 +114,8 @@ async fn run() -> Result<(), String> {
                 ..ClientConfig::default()
             },
             download_dir: config.downloads.directory().map_err(|e| e.to_string())?,
+            share_dirs: config.shares.directories().map_err(|e| e.to_string())?,
+            config_path: Some(config_path.clone()),
         },
         store,
     );
