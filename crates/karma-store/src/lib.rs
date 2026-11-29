@@ -158,6 +158,14 @@ impl Store {
         self.query("SELECT * FROM downloads ORDER BY id")
     }
 
+    /// Forgets a download. Returns whether it existed.
+    pub fn remove(&self, id: DownloadId) -> Result<bool, StoreError> {
+        let removed = self
+            .conn
+            .execute("DELETE FROM downloads WHERE id = ?1", [id_to_row(id)])?;
+        Ok(removed > 0)
+    }
+
     pub fn download(&self, id: DownloadId) -> Result<Option<StoredDownload>, StoreError> {
         Ok(self
             .conn
@@ -414,6 +422,15 @@ mod tests {
             Store::open(&path),
             Err(StoreError::TooNew { found: 99, .. })
         ));
+    }
+
+    #[test]
+    fn remove_forgets_a_download() {
+        let store = Store::open_in_memory().unwrap();
+        let id = store.add_download(&request("a.flac")).unwrap();
+        assert!(store.remove(id).unwrap());
+        assert!(!store.remove(id).unwrap());
+        assert_eq!(store.downloads().unwrap(), Vec::<StoredDownload>::new());
     }
 
     #[test]

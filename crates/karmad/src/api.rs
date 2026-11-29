@@ -1,0 +1,304 @@
+//! The HTTP and WebSocket API.
+
+use std::sync::Arc;
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use karma_api::{
+    ApiError, Connection, Download, DownloadState, Event, File, NewDownloads, NewSearch, Search,
+    SearchResult, SearchResults, Status,
+};
+use serde::Deserialize;
+use tokio::sync::broadcast::error::RecvError;
+use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
+use utoipa::{Modify, OpenApi};
+
+use crate::daemon::{Daemon, DaemonError};
+use crate::token;
+
+#[derive(Clone)]
+struct AppState {
+    daemon: Arc<Daemon>,
+    token: Arc<str>,
+}
+
+/// The API's routes. Everything but the `OpenAPI` document needs the token,
+/// as `Authorization: Bearer <token>` or, for the WebSocket, `?token=`.
+pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
+    let state = AppState {
+        daemon,
+        token: token.into(),
+    };
+    let protected = Router::new()
+        .route("/status", get(status))
+        .route("/connect", post(connect))
+        .route("/searches", get(list_searches).post(start_search))
+        .route("/searches/{id}", get(search_results).delete(remove_search))
+        .route("/downloads", get(list_downloads).post(add_downloads))
+        .route("/downloads/{id}", axum::routing::delete(remove_download))
+        .route("/events", get(events))
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
+    let api = Router::new()
+        .route("/openapi.json", get(openapi))
+        .merge(protected)
+        .fallback(not_found)
+        .with_state(state);
+    Router::new().nest(karma_api::PREFIX, api)
+}
+
+#[derive(OpenApi)]
+#[openapi(
+    info(
+        title = "karmad",
+        description = "Karma's Soulseek daemon. Every route but this document needs the token \
+                       printed by `karmad token`: `Authorization: Bearer <token>`, or \
+                       `?token=<token>` for the WebSocket."
+    ),
+    paths(
+        status,
+        connect,
+        list_searches,
+        start_search,
+        search_results,
+        remove_search,
+        list_downloads,
+        add_downloads,
+        remove_download,
+        events
+    ),
+    components(schemas(
+        Status,
+        Connection,
+        NewSearch,
+        Search,
+        SearchResults,
+        SearchResult,
+        File,
+        NewDownloads,
+        Download,
+        DownloadState,
+        Event,
+        ApiError
+    )),
+    modifiers(&BearerAuth),
+    security(("token" = []))
+)]
+pub struct ApiDoc;
+
+struct BearerAuth;
+
+impl Modify for BearerAuth {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        let components = openapi.components.get_or_insert_with(Default::default);
+        components.add_security_scheme(
+            "token",
+            SecurityScheme::Http(HttpBuilder::new().scheme(HttpAuthScheme::Bearer).build()),
+        );
+    }
+}
+
+async fn openapi() -> Json<utoipa::openapi::OpenApi> {
+    Json(ApiDoc::openapi())
+}
+
+#[derive(Deserialize)]
+struct TokenQuery {
+    token: Option<String>,
+}
+
+async fn require_token(
+    State(state): State<AppState>,
+    Query(query): Query<TokenQuery>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let header = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    let given = header.or(query.token.as_deref());
+    match given {
+        Some(given) if token::matches(&state.token, given) => next.run(request).await,
+        _ => error(StatusCode::UNAUTHORIZED, "missing or wrong token"),
+    }
+}
+
+fn error(status: StatusCode, message: impl Into<String>) -> Response {
+    let body = ApiError {
+        error: message.into(),
+    };
+    (status, Json(body)).into_response()
+}
+
+impl IntoResponse for DaemonError {
+    fn into_response(self) -> Response {
+        let status = match &self {
+            Self::NotConnected => StatusCode::SERVICE_UNAVAILABLE,
+            Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        error(status, self.to_string())
+    }
+}
+
+async fn not_found() -> Response {
+    error(StatusCode::NOT_FOUND, "no such route")
+}
+
+/// The daemon and its connection.
+#[utoipa::path(get, path = "/api/v1/status", responses((status = 200, body = Status)))]
+async fn status(State(state): State<AppState>) -> Json<Status> {
+    Json(state.daemon.status())
+}
+
+/// Connect now: skip the wait before the next retry, or take the account
+/// back after it was used elsewhere.
+#[utoipa::path(post, path = "/api/v1/connect", responses((status = 202)))]
+async fn connect(State(state): State<AppState>) -> StatusCode {
+    state.daemon.connect_now();
+    StatusCode::ACCEPTED
+}
+
+/// Searches of this daemon run, oldest first.
+#[utoipa::path(get, path = "/api/v1/searches", responses((status = 200, body = [Search])))]
+async fn list_searches(State(state): State<AppState>) -> Json<Vec<Search>> {
+    Json(state.daemon.searches())
+}
+
+/// Start a search. Results arrive as `search_result` events and collect
+/// under `/searches/{id}`.
+#[utoipa::path(
+    post,
+    path = "/api/v1/searches",
+    request_body = NewSearch,
+    responses(
+        (status = 201, body = Search),
+        (status = 400, body = ApiError),
+        (status = 503, description = "not connected", body = ApiError)
+    )
+)]
+async fn start_search(
+    State(state): State<AppState>,
+    Json(new): Json<NewSearch>,
+) -> Result<(StatusCode, Json<Search>), DaemonError> {
+    let search = state.daemon.start_search(&new.query)?;
+    Ok((StatusCode::CREATED, Json(search)))
+}
+
+/// A search and its results so far.
+#[utoipa::path(
+    get,
+    path = "/api/v1/searches/{id}",
+    params(("id" = u32, Path)),
+    responses((status = 200, body = SearchResults), (status = 404, body = ApiError))
+)]
+async fn search_results(
+    State(state): State<AppState>,
+    Path(id): Path<u32>,
+) -> Result<Json<SearchResults>, DaemonError> {
+    state.daemon.search_results(id).map(Json)
+}
+
+/// Forget a search and its results.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/searches/{id}",
+    params(("id" = u32, Path)),
+    responses((status = 204), (status = 404, body = ApiError))
+)]
+async fn remove_search(
+    State(state): State<AppState>,
+    Path(id): Path<u32>,
+) -> Result<StatusCode, DaemonError> {
+    state.daemon.remove_search(id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Every download the daemon remembers, oldest first.
+#[utoipa::path(get, path = "/api/v1/downloads", responses((status = 200, body = [Download])))]
+async fn list_downloads(State(state): State<AppState>) -> Result<Json<Vec<Download>>, DaemonError> {
+    state.daemon.downloads().map(Json)
+}
+
+/// Queue files from one user. Works while disconnected too: the files are
+/// remembered and requested once connected.
+#[utoipa::path(
+    post,
+    path = "/api/v1/downloads",
+    request_body = NewDownloads,
+    responses((status = 201, body = [Download]), (status = 400, body = ApiError))
+)]
+async fn add_downloads(
+    State(state): State<AppState>,
+    Json(new): Json<NewDownloads>,
+) -> Result<(StatusCode, Json<Vec<Download>>), DaemonError> {
+    let added = state.daemon.add_downloads(new)?;
+    Ok((StatusCode::CREATED, Json(added)))
+}
+
+/// Cancel a download if it's running, and forget it. A partial file stays
+/// on disk, so queueing the same file again resumes it.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/downloads/{id}",
+    params(("id" = u64, Path)),
+    responses((status = 204), (status = 404, body = ApiError))
+)]
+async fn remove_download(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+) -> Result<StatusCode, DaemonError> {
+    state.daemon.remove_download(id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// WebSocket of `Event`s as JSON text messages, starting with the current
+/// status.
+#[utoipa::path(
+    get,
+    path = "/api/v1/events",
+    params(("token" = Option<String>, Query, description = "the API token, for clients that can't set headers")),
+    responses((status = 101, description = "WebSocket of Event messages", body = Event))
+)]
+async fn events(State(state): State<AppState>, ws: WebSocketUpgrade) -> Response {
+    ws.on_upgrade(move |socket| stream_events(socket, state.daemon))
+}
+
+async fn stream_events(mut socket: WebSocket, daemon: Arc<Daemon>) {
+    let mut events = daemon.subscribe();
+    if send(&mut socket, &Event::Status(daemon.status()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    loop {
+        let event = tokio::select! {
+            event = events.recv() => match event {
+                Ok(event) => event,
+                Err(RecvError::Lagged(missed)) => Event::Lagged { missed },
+                Err(RecvError::Closed) => return,
+            },
+            incoming = socket.recv() => match incoming {
+                // We don't expect messages; just notice when the client leaves.
+                Some(Ok(Message::Close(_)) | Err(_)) | None => return,
+                Some(Ok(_)) => continue,
+            },
+        };
+        if send(&mut socket, &event).await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn send(socket: &mut WebSocket, event: &Event) -> Result<(), axum::Error> {
+    let json = serde_json::to_string(event).expect("events always serialize");
+    socket.send(Message::Text(json.into())).await
+}

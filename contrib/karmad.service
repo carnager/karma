@@ -1,0 +1,17 @@
+# systemd user unit for karmad.
+#   cp contrib/karmad.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now karmad
+# Adjust ExecStart if karmad isn't in ~/.cargo/bin.
+
+[Unit]
+Description=Karma Soulseek daemon
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=%h/.cargo/bin/karmad
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

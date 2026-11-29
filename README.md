@@ -14,15 +14,16 @@ crates/
                 (one connection per peer, searches, resumable downloads).
   karma-config  The TOML config file.
   karma-store   Persistent state in SQLite (download queue so far).
+  karma-api     Types of the daemon's HTTP/WebSocket API, shared with clients.
+  karmad        The daemon: stays logged in, keeps the queue, serves the API.
+  karma-testkit Test fixtures (a scriptable fake Soulseek server).
 ```
 
 Planned:
 
 ```
   karma-shares      share index (SQLite FTS5), folder watcher, audio metadata
-  karma-api-types   serde types for the HTTP/WebSocket API, shared by daemon and clients
   karma-client      typed async Rust client for the API (used by the native client and CLI)
-  karmad            the daemon: session logic, persistence, axum API, embedded web UI
 web/                Svelte 5 + Tailwind UI, built to static files and embedded in karmad
 ```
 
@@ -55,6 +56,34 @@ offline wait (without taking a download slot) and continue when the server
 reports them back online. Users who are online but unreachable are retried
 with growing pauses (1, 2, 4, 8, then every 15 minutes; 10 attempts).
 
+## The daemon
+
+```sh
+cargo run -p karmad            # connects, reconnects, resumes the queue
+cargo run -p karmad -- token   # prints the API token
+```
+
+The API lives under `http://127.0.0.1:5030/api/v1` (`[api] listen` in the
+config). Every route needs the token, as `Authorization: Bearer <token>`, or
+`?token=` for the WebSocket; the `OpenAPI` description at `/api/v1/openapi.json`
+is public.
+
+| Route | |
+|---|---|
+| `GET /status` | account, connection state, listen port |
+| `POST /connect` | reconnect now (e.g. after the account was used elsewhere) |
+| `GET/POST /searches`, `GET/DELETE /searches/{id}` | searches and their results |
+| `GET/POST /downloads`, `DELETE /downloads/{id}` | the download queue |
+| `GET /events` | WebSocket of JSON events: status, downloads, search results |
+
+```sh
+TOKEN=$(karmad token)
+curl -H "Authorization: Bearer $TOKEN" -d '{"query":"artist album"}' \
+     -H 'content-type: application/json' http://127.0.0.1:5030/api/v1/searches
+```
+
+`contrib/karmad.service` runs it as a systemd user service.
+
 ## Configuration
 
 `~/.config/karma/config.toml` (or `$XDG_CONFIG_HOME/karma/config.toml`); the
@@ -85,7 +114,7 @@ scripts that generate usernames; use one fixed account.
 3. ~~Searching and streaming search results~~
 4. ~~Downloads: queueing, transfer negotiation, resume, persistent queue,
    limits~~
-5. `karmad` with REST + WebSocket events + OpenAPI, then the web UI (Search, Transfers)
+5. ~~`karmad` with REST + WebSocket events + OpenAPI~~, then the web UI (Search, Transfers)
 6. Sharing: index, uploads, slots, distributed network, UPnP/NAT-PMP
 7. Chat, rooms, browse, wishlists
 8. Native client on `karma-client`

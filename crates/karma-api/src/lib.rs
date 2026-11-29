@@ -1,0 +1,225 @@
+//! The types of karmad's API, version 1.
+//!
+//! The daemon serves them as JSON over HTTP (`/api/v1/…`) and pushes
+//! [`Event`]s over a WebSocket (`/api/v1/events`). Clients (the web UI, a
+//! native app, scripts) use the same types, so they can't drift apart. The
+//! `OpenAPI` description at `/api/v1/openapi.json` is generated from them.
+
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+/// Prefix of every API route.
+pub const PREFIX: &str = "/api/v1";
+
+/// The daemon and its connection to the Soulseek network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Status {
+    /// Version of karmad.
+    pub version: String,
+    /// The Soulseek account the daemon uses.
+    pub username: String,
+    /// The Soulseek server, `host:port`.
+    pub server: String,
+    pub connection: Connection,
+    /// Port peers connect to, while connected.
+    pub listen_port: Option<u16>,
+    pub uptime_secs: u64,
+}
+
+/// State of the connection to the Soulseek server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Connection {
+    Connecting,
+    Connected,
+    /// The connection failed or dropped. If `retry_in_secs` is set, the daemon
+    /// tries again by itself; otherwise `POST /connect` does.
+    Disconnected {
+        reason: String,
+        retry_in_secs: Option<u64>,
+    },
+    /// Someone logged in with the same account elsewhere. The daemon doesn't
+    /// fight over the account; `POST /connect` takes it back.
+    LoggedInElsewhere,
+}
+
+/// Start a search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct NewSearch {
+    pub query: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Search {
+    pub id: u32,
+    pub query: String,
+    /// Unix time in seconds.
+    pub started_at: u64,
+    /// Peers that answered.
+    pub responses: usize,
+    /// Files in all answers.
+    pub files: usize,
+}
+
+/// A search and every answer so far.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SearchResults {
+    pub search: Search,
+    pub results: Vec<SearchResult>,
+}
+
+/// One peer's answer to a search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SearchResult {
+    pub username: String,
+    /// Whether the peer has a free upload slot right now.
+    pub slot_free: bool,
+    /// Average upload speed in bytes per second.
+    pub upload_speed: u32,
+    /// Uploads waiting in the peer's queue.
+    pub queue_length: u32,
+    pub files: Vec<File>,
+}
+
+/// A file offered by a peer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct File {
+    /// Full remote path, backslash-separated; pass it unchanged to download.
+    pub path: String,
+    pub size: u64,
+    /// kbps, for lossy formats.
+    pub bitrate: Option<u32>,
+    /// Seconds.
+    pub duration: Option<u32>,
+    pub vbr: Option<bool>,
+    /// Hz, for lossless formats.
+    pub sample_rate: Option<u32>,
+    pub bit_depth: Option<u32>,
+}
+
+/// Queue files from one user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct NewDownloads {
+    pub username: String,
+    /// Remote paths exactly as the user listed them.
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Download {
+    pub id: u64,
+    pub username: String,
+    /// Remote path.
+    pub path: String,
+    /// Local directory the file is saved in.
+    pub directory: String,
+    pub state: DownloadState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum DownloadState {
+    /// Waiting for a free download slot.
+    Waiting,
+    /// The user is offline; continues when they return.
+    Offline,
+    /// The user couldn't be reached; retried later.
+    Unreachable {
+        reason: String,
+    },
+    Connecting,
+    /// In the user's upload queue.
+    Queued {
+        place: Option<u32>,
+    },
+    Starting {
+        size: u64,
+    },
+    Transferring {
+        bytes: u64,
+        size: u64,
+    },
+    Completed {
+        /// Where the file ended up.
+        path: String,
+        size: u64,
+    },
+    Failed {
+        reason: String,
+    },
+    Cancelled,
+}
+
+impl DownloadState {
+    /// Completed, failed or cancelled.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        matches!(
+            self,
+            Self::Completed { .. } | Self::Failed { .. } | Self::Cancelled
+        )
+    }
+}
+
+/// Something that happened, pushed over the WebSocket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    /// The daemon's status changed. Also sent first on every new socket.
+    Status(Status),
+    /// A download was added or changed.
+    Download(Download),
+    /// A download was removed from the list.
+    DownloadRemoved { id: u64 },
+    /// A peer answered a search.
+    SearchResult {
+        search_id: u32,
+        result: SearchResult,
+    },
+    /// This socket fell behind and `missed` events were dropped: reload the
+    /// lists over HTTP.
+    Lagged { missed: u64 },
+}
+
+/// Body of every error response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ApiError {
+    pub error: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_are_tagged() {
+        let event = Event::Download(Download {
+            id: 3,
+            username: "alice".into(),
+            path: "Music\\a.flac".into(),
+            directory: "/dl/Music".into(),
+            state: DownloadState::Transferring { bytes: 1, size: 2 },
+        });
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["type"], "download");
+        assert_eq!(json["id"], 3);
+        assert_eq!(json["state"]["state"], "transferring");
+        assert_eq!(json["state"]["bytes"], 1);
+        assert_eq!(serde_json::from_value::<Event>(json).unwrap(), event);
+    }
+
+    #[test]
+    fn connection_states() {
+        let json = serde_json::to_value(Connection::Disconnected {
+            reason: "timeout".into(),
+            retry_in_secs: Some(10),
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"state": "disconnected", "reason": "timeout", "retry_in_secs": 10})
+        );
+        let json = serde_json::to_value(Connection::LoggedInElsewhere).unwrap();
+        assert_eq!(json, serde_json::json!({"state": "logged_in_elsewhere"}));
+    }
+}

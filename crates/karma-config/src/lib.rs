@@ -25,6 +25,28 @@ pub struct Config {
     pub network: NetworkConfig,
     #[serde(default)]
     pub downloads: DownloadsConfig,
+    #[serde(default)]
+    pub api: ApiConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiConfig {
+    /// Address karmad's HTTP API listens on.
+    #[serde(default = "default_api_listen")]
+    pub listen: std::net::SocketAddr,
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self {
+            listen: default_api_listen(),
+        }
+    }
+}
+
+fn default_api_listen() -> std::net::SocketAddr {
+    std::net::SocketAddr::from(([127, 0, 0, 1], 5030))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -293,6 +315,7 @@ mod tests {
         assert_eq!(config.network.listen_port, DEFAULT_LISTEN_PORT);
         assert_eq!(config.network.max_peer_connections, 500);
         assert_eq!(config.downloads.max_active, 50);
+        assert_eq!(config.api.listen.to_string(), "127.0.0.1:5030");
     }
 
     #[test]

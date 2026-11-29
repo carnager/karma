@@ -1,0 +1,386 @@
+//! The daemon's state and its connection to the Soulseek network.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use karma_api as api;
+use karma_core::client::download::safe_folder_name;
+use karma_core::server::ServerError;
+use karma_core::session::SessionError;
+use karma_core::{Client, ClientConfig, ClientEvent, DownloadRequest, SessionConfig};
+use karma_proto::server::ServerResponse;
+use karma_store::{Store, StoreError};
+use thiserror::Error;
+use tokio::sync::{Notify, broadcast, mpsc};
+use tracing::{info, warn};
+
+use crate::convert;
+
+/// First pause before reconnecting; doubles up to [`MAX_RETRY_DELAY`].
+const FIRST_RETRY_DELAY: Duration = Duration::from_secs(5);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
+
+/// Events buffered per WebSocket before it counts as lagging.
+const EVENT_BUFFER: usize = 4096;
+
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    pub session: SessionConfig,
+    pub client: ClientConfig,
+    /// Downloads go to a subfolder of this, named after the remote folder.
+    pub download_dir: PathBuf,
+}
+
+#[derive(Debug, Error)]
+pub enum DaemonError {
+    #[error("not connected to the Soulseek server")]
+    NotConnected,
+    #[error("no such {0}")]
+    NotFound(&'static str),
+    #[error("{0}")]
+    BadRequest(String),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+struct SearchEntry {
+    query: String,
+    started_at: u64,
+    results: Vec<api::SearchResult>,
+    files: usize,
+}
+
+impl SearchEntry {
+    fn summary(&self, id: u32) -> api::Search {
+        api::Search {
+            id,
+            query: self.query.clone(),
+            started_at: self.started_at,
+            responses: self.results.len(),
+            files: self.files,
+        }
+    }
+}
+
+pub struct Daemon {
+    config: DaemonConfig,
+    store: Mutex<Store>,
+    client: Mutex<Option<Client>>,
+    connection: Mutex<(api::Connection, Option<u16>)>,
+    searches: Mutex<BTreeMap<u32, SearchEntry>>,
+    events: broadcast::Sender<api::Event>,
+    started: Instant,
+    reconnect: Notify,
+}
+
+/// Why a session ended.
+enum Ended {
+    Relogged,
+    Failed(String),
+}
+
+/// Locks a mutex, ignoring poisoning: a panicking handler must not take the
+/// whole daemon down with it.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+impl Daemon {
+    #[must_use]
+    pub fn new(config: DaemonConfig, store: Store) -> Arc<Self> {
+        let (events, _) = broadcast::channel(EVENT_BUFFER);
+        Arc::new(Self {
+            config,
+            store: Mutex::new(store),
+            client: Mutex::new(None),
+            connection: Mutex::new((api::Connection::Connecting, None)),
+            searches: Mutex::new(BTreeMap::new()),
+            events,
+            started: Instant::now(),
+            reconnect: Notify::new(),
+        })
+    }
+
+    /// Starts connecting, and keeps reconnecting, in the background.
+    pub fn spawn(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(Arc::clone(self).run())
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<api::Event> {
+        self.events.subscribe()
+    }
+
+    #[must_use]
+    pub fn status(&self) -> api::Status {
+        let (connection, listen_port) = lock(&self.connection).clone();
+        api::Status {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            username: self.config.session.username.clone(),
+            server: self.config.session.server.clone(),
+            connection,
+            listen_port,
+            uptime_secs: self.started.elapsed().as_secs(),
+        }
+    }
+
+    /// Connects now instead of waiting for the next retry, or after the
+    /// account was taken over elsewhere.
+    pub fn connect_now(&self) {
+        self.reconnect.notify_one();
+    }
+
+    fn client(&self) -> Result<Client, DaemonError> {
+        lock(&self.client).clone().ok_or(DaemonError::NotConnected)
+    }
+
+    fn publish(&self, event: api::Event) {
+        // No subscribers is fine.
+        let _ = self.events.send(event);
+    }
+
+    fn set_connection(&self, connection: api::Connection, listen_port: Option<u16>) {
+        *lock(&self.connection) = (connection, listen_port);
+        self.publish(api::Event::Status(self.status()));
+    }
+
+    // --- searches ---
+
+    pub fn start_search(&self, query: &str) -> Result<api::Search, DaemonError> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Err(DaemonError::BadRequest("the search query is empty".into()));
+        }
+        let id = self
+            .client()?
+            .search(query)
+            .map_err(|_| DaemonError::NotConnected)?;
+        let entry = SearchEntry {
+            query: query.to_owned(),
+            started_at: unix_now(),
+            results: Vec::new(),
+            files: 0,
+        };
+        let summary = entry.summary(id);
+        lock(&self.searches).insert(id, entry);
+        Ok(summary)
+    }
+
+    #[must_use]
+    pub fn searches(&self) -> Vec<api::Search> {
+        lock(&self.searches)
+            .iter()
+            .map(|(id, entry)| entry.summary(*id))
+            .collect()
+    }
+
+    pub fn search_results(&self, id: u32) -> Result<api::SearchResults, DaemonError> {
+        let searches = lock(&self.searches);
+        let entry = searches.get(&id).ok_or(DaemonError::NotFound("search"))?;
+        Ok(api::SearchResults {
+            search: entry.summary(id),
+            results: entry.results.clone(),
+        })
+    }
+
+    pub fn remove_search(&self, id: u32) -> Result<(), DaemonError> {
+        lock(&self.searches)
+            .remove(&id)
+            .map(|_| ())
+            .ok_or(DaemonError::NotFound("search"))
+    }
+
+    // --- downloads ---
+
+    pub fn downloads(&self) -> Result<Vec<api::Download>, DaemonError> {
+        let stored = lock(&self.store).downloads()?;
+        Ok(stored.iter().map(convert::download).collect())
+    }
+
+    /// Queues files. They are remembered even while disconnected and start
+    /// once connected.
+    pub fn add_downloads(&self, new: api::NewDownloads) -> Result<Vec<api::Download>, DaemonError> {
+        if new.username.trim().is_empty() {
+            return Err(DaemonError::BadRequest("username is empty".into()));
+        }
+        if new.files.is_empty() || new.files.iter().any(|f| f.trim().is_empty()) {
+            return Err(DaemonError::BadRequest("no files, or an empty path".into()));
+        }
+        let client = lock(&self.client).clone();
+        let mut added = Vec::with_capacity(new.files.len());
+        for path in new.files {
+            let mut directory = self.config.download_dir.clone();
+            if let Some(folder) = safe_folder_name(&path) {
+                directory.push(folder);
+            }
+            let request = DownloadRequest {
+                username: new.username.clone(),
+                path,
+                directory,
+            };
+            let store = lock(&self.store);
+            let id = store.add_download(&request)?;
+            let stored = store
+                .download(id)?
+                .ok_or(DaemonError::NotFound("download"))?;
+            drop(store);
+            let download = convert::download(&stored);
+            self.publish(api::Event::Download(download.clone()));
+            if let Some(client) = &client {
+                // If the session just ended, the next one restores it.
+                let _ = client.download_with_id(id, request);
+            }
+            added.push(download);
+        }
+        Ok(added)
+    }
+
+    /// Cancels a download if it's running and forgets it. A partial file
+    /// stays on disk.
+    pub fn remove_download(&self, id: u64) -> Result<(), DaemonError> {
+        if !lock(&self.store).remove(id)? {
+            return Err(DaemonError::NotFound("download"));
+        }
+        if let Some(client) = lock(&self.client).clone() {
+            let _ = client.cancel_download(id);
+        }
+        self.publish(api::Event::DownloadRemoved { id });
+        Ok(())
+    }
+
+    // --- the connection ---
+
+    async fn run(self: Arc<Self>) {
+        let mut delay = FIRST_RETRY_DELAY;
+        loop {
+            self.set_connection(api::Connection::Connecting, None);
+            let started = Client::start(self.config.session.clone(), self.config.client).await;
+            let retry = match started {
+                Ok((client, info, events)) => {
+                    delay = FIRST_RETRY_DELAY;
+                    info!(
+                        username = %self.config.session.username,
+                        port = client.session().listen_port(),
+                        "connected; public IP {}",
+                        info.own_ip
+                    );
+                    let port = client.session().listen_port();
+                    *lock(&self.client) = Some(client.clone());
+                    self.set_connection(api::Connection::Connected, Some(port));
+                    self.restore_downloads(&client);
+                    let ended = self.pump(events).await;
+                    *lock(&self.client) = None;
+                    match ended {
+                        Ended::Relogged => {
+                            warn!("logged out: the account was used elsewhere");
+                            self.set_connection(api::Connection::LoggedInElsewhere, None);
+                            false
+                        }
+                        Ended::Failed(reason) => {
+                            warn!(%reason, "disconnected");
+                            self.disconnected(reason, Some(delay));
+                            true
+                        }
+                    }
+                }
+                // Wrong credentials won't fix themselves.
+                Err(SessionError::Server(error @ ServerError::LoginRejected { .. })) => {
+                    warn!(%error, "login rejected");
+                    self.disconnected(error.to_string(), None);
+                    false
+                }
+                Err(error) => {
+                    warn!(%error, "could not connect");
+                    self.disconnected(error.to_string(), Some(delay));
+                    true
+                }
+            };
+            if retry {
+                tokio::select! {
+                    () = tokio::time::sleep(delay) => {}
+                    () = self.reconnect.notified() => {}
+                }
+                delay = (delay * 2).min(MAX_RETRY_DELAY);
+            } else {
+                self.reconnect.notified().await;
+                delay = FIRST_RETRY_DELAY;
+            }
+        }
+    }
+
+    fn disconnected(&self, reason: String, retry: Option<Duration>) {
+        let connection = api::Connection::Disconnected {
+            reason,
+            retry_in_secs: retry.map(|d| d.as_secs()),
+        };
+        self.set_connection(connection, None);
+    }
+
+    /// Hands unfinished downloads from the store to a new client.
+    fn restore_downloads(&self, client: &Client) {
+        let unfinished = match lock(&self.store).unfinished() {
+            Ok(unfinished) => unfinished,
+            Err(error) => {
+                warn!(%error, "could not read the download queue");
+                return;
+            }
+        };
+        if !unfinished.is_empty() {
+            info!(count = unfinished.len(), "resuming downloads");
+        }
+        for d in unfinished {
+            let _ = client.download_with_id(d.id, d.request);
+        }
+    }
+
+    /// Handles client events until the session ends.
+    async fn pump(&self, mut events: mpsc::Receiver<ClientEvent>) -> Ended {
+        let mut relogged = false;
+        while let Some(event) = events.recv().await {
+            match event {
+                ClientEvent::Download(update) => {
+                    let stored = {
+                        let store = lock(&self.store);
+                        if let Err(error) = store.record(&update) {
+                            warn!(%error, "could not save a download");
+                        }
+                        store.download(update.id)
+                    };
+                    // Removed downloads report their cancellation; stay quiet.
+                    if let Ok(Some(stored)) = stored {
+                        self.publish(api::Event::Download(convert::download(&stored)));
+                    }
+                }
+                ClientEvent::SearchResult { username, response } => {
+                    let search_id = response.token;
+                    let result = convert::search_result(username, &response);
+                    let mut searches = lock(&self.searches);
+                    let Some(entry) = searches.get_mut(&search_id) else {
+                        continue;
+                    };
+                    entry.files += result.files.len();
+                    entry.results.push(result.clone());
+                    drop(searches);
+                    self.publish(api::Event::SearchResult { search_id, result });
+                }
+                ClientEvent::Server(ServerResponse::Relogged) => relogged = true,
+                ClientEvent::Server(_) => {}
+                ClientEvent::Closed(error) => {
+                    return if relogged {
+                        Ended::Relogged
+                    } else {
+                        Ended::Failed(error.to_string())
+                    };
+                }
+            }
+        }
+        Ended::Failed("the client stopped".into())
+    }
+}
