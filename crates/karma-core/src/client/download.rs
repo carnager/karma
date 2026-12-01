@@ -4,6 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use karma_proto::server::md5_hex;
 use tokio::fs::{self, File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 use tokio::net::TcpStream;
@@ -64,43 +65,74 @@ pub fn safe_folder_name(remote_path: &str) -> Option<String> {
     }
 }
 
-/// The in-progress name for `final_path`.
+/// The in-progress name for `final_path`. Every source has its own, so
+/// nothing is ever put together from two users' files.
 #[must_use]
-pub fn part_path(final_path: &Path) -> PathBuf {
-    let mut name = final_path.file_name().unwrap_or_default().to_os_string();
-    name.push(".part");
-    final_path.with_file_name(name)
+pub fn part_path(final_path: &Path, username: &str, remote_path: &str) -> PathBuf {
+    /// What file systems allow.
+    const MAX_NAME: usize = 255;
+    let source = md5_hex(format!("{username}\n{remote_path}").as_bytes());
+    let suffix = format!(".{}.part", &source[..8]);
+    let name = final_path.file_name().unwrap_or_default().to_string_lossy();
+    let mut end = name.len().min(MAX_NAME - suffix.len());
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    final_path.with_file_name(format!("{}{suffix}", &name[..end]))
 }
 
-/// Receives `size` bytes into the `.part` file next to `final_path`,
-/// resuming whatever is already there, then moves it into place.
+/// Why a file couldn't be received.
+#[derive(Debug, thiserror::Error)]
+pub enum ReceiveError {
+    /// The peer or the network; trying again or elsewhere may help.
+    #[error("{0}")]
+    Remote(io::Error),
+    /// Our disk; it won't.
+    #[error("{LOCAL_ERROR}: {0}")]
+    Local(io::Error),
+}
+
+/// How the reasons of failures on our side start.
+pub const LOCAL_ERROR: &str = "could not save the file";
+
+/// Whether a failure's reason is on our side, so that another source
+/// wouldn't help.
+#[must_use]
+pub fn is_local_failure(reason: &str) -> bool {
+    reason.starts_with(LOCAL_ERROR)
+}
+
+/// Receives `size` bytes into `part`, resuming whatever is already there,
+/// then moves it to `final_path`.
 ///
 /// `progress` is called with the total bytes on disk now and then. Returns
 /// the path the file ended up at, which differs from `final_path` if that
 /// name was already taken.
 pub async fn receive(
     mut stream: TcpStream,
+    part: &Path,
     final_path: &Path,
     size: u64,
     mut progress: impl FnMut(u64),
-) -> io::Result<PathBuf> {
+) -> Result<PathBuf, ReceiveError> {
+    use ReceiveError::{Local, Remote};
     if let Some(dir) = final_path.parent() {
-        fs::create_dir_all(dir).await?;
+        fs::create_dir_all(dir).await.map_err(Local)?;
     }
-    let part = part_path(final_path);
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&part)
-        .await?;
-    let mut done = file.metadata().await?.len();
+        .open(part)
+        .await
+        .map_err(Local)?;
+    let mut done = file.metadata().await.map_err(Local)?.len();
     if done > size {
         // Not the same file anymore; start over.
-        file.set_len(0).await?;
+        file.set_len(0).await.map_err(Local)?;
         done = 0;
     }
 
-    stream.write_u64_le(done).await?;
+    stream.write_u64_le(done).await.map_err(Remote)?;
     progress(done);
 
     let mut out = BufWriter::new(&mut file);
@@ -110,30 +142,31 @@ pub async fn receive(
         let want = usize::try_from(size - done).map_or(CHUNK, |left| left.min(CHUNK));
         let n = tokio::time::timeout(STALL_TIMEOUT, stream.read(&mut buf[..want]))
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "transfer stalled"))??;
+            .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "transfer stalled")))
+            .map_err(Remote)?;
         if n == 0 {
-            out.flush().await?;
-            return Err(io::Error::new(
+            out.flush().await.map_err(Local)?;
+            return Err(Remote(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 format!("connection closed after {done} of {size} bytes"),
-            ));
+            )));
         }
-        out.write_all(&buf[..n]).await?;
+        out.write_all(&buf[..n]).await.map_err(Local)?;
         done += n as u64;
         if last_report.elapsed() >= PROGRESS_INTERVAL {
             progress(done);
             last_report = Instant::now();
         }
     }
-    out.flush().await?;
-    file.sync_all().await?;
+    out.flush().await.map_err(Local)?;
+    file.sync_all().await.map_err(Local)?;
     drop(file);
     // The downloader closes the connection to signal completion.
     drop(stream);
     progress(done);
 
     let target = free_path(final_path).await;
-    fs::rename(&part, &target).await?;
+    fs::rename(part, &target).await.map_err(Local)?;
     Ok(target)
 }
 
@@ -189,10 +222,17 @@ mod tests {
 
     #[test]
     fn part_names() {
-        assert_eq!(
-            part_path(Path::new("/dl/a.flac")),
-            PathBuf::from("/dl/a.flac.part")
-        );
+        let part = |path: &str, user: &str| part_path(Path::new(path), user, "Music\\a.flac");
+        let alice = part("/dl/a.flac", "alice");
+        let name = alice.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with("a.flac."), "{name}");
+        assert_eq!(alice.extension().unwrap(), "part");
+        assert_eq!(alice, part("/dl/a.flac", "alice"));
+        assert_ne!(alice, part("/dl/a.flac", "bob"));
+        // As long as names can be, cut at a character.
+        let long = part(&format!("/dl/{}", "ä".repeat(127)), "alice");
+        assert!(long.file_name().unwrap().len() <= 255);
+        assert_eq!(long, part(&format!("/dl/{}", "ä".repeat(127)), "alice"));
     }
 
     #[tokio::test]

@@ -13,8 +13,8 @@ use karma_api::{
     ApiError, Connection, Conversation, DirListing, Download, DownloadState, Event, File, Folder,
     Message as PrivateMessage, NewDownloads, NewMessage, NewSearch, NewWish, PortFailure,
     PortMapping, PortMethod, Removed, Search, SearchResult, SearchResults, Settings,
-    SettingsUpdate, ShareStatus, Shares, Status, Upload, UploadState, UserInfo, Wish, WishResult,
-    WishResults,
+    SettingsUpdate, ShareStatus, Shares, Source, Status, SwitchDownloads, Upload, UploadState,
+    UserInfo, Wish, WishResult, WishResults,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -50,6 +50,8 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
         )
         .route("/downloads/{id}", axum::routing::delete(remove_download))
         .route("/downloads/{id}/retry", post(retry_download))
+        .route("/downloads/{id}/sources", get(download_sources))
+        .route("/downloads/switch", post(switch_downloads))
         .route("/uploads", get(list_uploads).delete(clear_uploads))
         .route("/uploads/{id}", axum::routing::delete(remove_upload))
         .route("/users/{username}/info", get(user_info))
@@ -100,6 +102,8 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
         remove_download,
         clear_downloads,
         retry_download,
+        download_sources,
+        switch_downloads,
         list_uploads,
         clear_uploads,
         remove_upload,
@@ -148,6 +152,8 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
         PortMapping,
         PortMethod,
         PortFailure,
+        Source,
+        SwitchDownloads,
         PrivateMessage,
         Conversation,
         NewMessage,
@@ -360,6 +366,36 @@ async fn clear_downloads(
     };
     let ids = state.daemon.clear_downloads(&which)?;
     Ok(Json(Removed { ids }))
+}
+
+/// Others who have the very same file as a download, the most promising
+/// first. They come from search results, so searching finds more.
+#[utoipa::path(
+    get,
+    path = "/api/v1/downloads/{id}/sources",
+    params(("id" = u64, Path)),
+    responses((status = 200, body = [Source]), (status = 404, body = ApiError))
+)]
+async fn download_sources(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+) -> Result<Json<Vec<Source>>, DaemonError> {
+    state.daemon.download_sources(id).map(Json)
+}
+
+/// Get downloads from someone else who has the very same files. Answers
+/// with those that were switched; others have no other source, or are done.
+#[utoipa::path(
+    post,
+    path = "/api/v1/downloads/switch",
+    request_body = SwitchDownloads,
+    responses((status = 200, body = [Download]))
+)]
+async fn switch_downloads(
+    State(state): State<AppState>,
+    Json(request): Json<SwitchDownloads>,
+) -> Result<Json<Vec<Download>>, DaemonError> {
+    state.daemon.switch_downloads(&request).map(Json)
 }
 
 /// Start a failed or cancelled download again. A partial file resumes.

@@ -122,6 +122,10 @@ pub struct DownloadsConfig {
     /// Downloads requested from peers at once; the rest wait their turn.
     #[serde(default = "default_max_active_downloads")]
     pub max_active: usize,
+    /// Whether to get files from someone else if their source keeps us
+    /// waiting.
+    #[serde(default = "default_switch_sources")]
+    pub switch_sources: bool,
 }
 
 impl Default for DownloadsConfig {
@@ -129,8 +133,13 @@ impl Default for DownloadsConfig {
         Self {
             directory: None,
             max_active: default_max_active_downloads(),
+            switch_sources: default_switch_sources(),
         }
     }
+}
+
+fn default_switch_sources() -> bool {
+    true
 }
 
 fn default_max_active_downloads() -> usize {
@@ -289,6 +298,13 @@ pub mod edit {
     pub fn set_download_directory(config: &Path, dir: &Path) -> Result<(), ConfigError> {
         update(config, |doc| {
             table(doc, "downloads")["directory"] = value(collapse_home(dir));
+        })
+    }
+
+    /// Sets `[downloads] switch_sources`.
+    pub fn set_switch_sources(config: &Path, enabled: bool) -> Result<(), ConfigError> {
+        update(config, |doc| {
+            table(doc, "downloads")["switch_sources"] = value(enabled);
         })
     }
 

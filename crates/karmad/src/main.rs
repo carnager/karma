@@ -16,7 +16,7 @@ use karma_config::Config;
 use karma_core::{ClientConfig, SessionConfig};
 use karma_portmap::Mapper;
 use karma_store::Store;
-use karmad::{Daemon, DaemonConfig, api, open_files, token};
+use karmad::{Daemon, DaemonConfig, Patience, api, open_files, token};
 use tracing::info;
 
 #[derive(Default)]
@@ -120,6 +120,8 @@ async fn run() -> Result<(), String> {
             },
             port_mapping: config.network.port_mapping,
             mapper: Mapper::network(),
+            switch_sources: config.downloads.switch_sources,
+            patience: Patience::default(),
             download_dir: config.downloads.directory().map_err(|e| e.to_string())?,
             share_dirs: config.shares.directories().map_err(|e| e.to_string())?,
             config_path: Some(config_path.clone()),

@@ -71,6 +71,13 @@ offline wait (without taking a download slot) and continue when the server
 reports them back online. Users who are online but unreachable are retried
 with growing pauses (1, 2, 4, 8, then every 15 minutes; 10 attempts).
 
+karmad gets a file from someone else if its source fails, is offline or
+unreachable for 5 minutes, or keeps us in a queue that doesn't move for 30.
+Only the very same file will do: of the exact same size, and either by the
+same name or in a folder whose audio files all have the same sizes. Other
+sources come from search results. `[downloads] switch_sources = false` turns
+it off.
+
 ## The daemon
 
 ```sh
@@ -90,6 +97,7 @@ is public.
 | `GET/POST /searches`, `GET/DELETE /searches/{id}` | searches and their results |
 | `GET/POST /downloads`, `DELETE /downloads/{id}` | the download queue |
 | `DELETE /downloads?state=finished` | forget finished (or `completed`, `failed`, `cancelled`) downloads |
+| `GET /downloads/{id}/sources`, `POST /downloads/switch` | who else has the very same file; get it from them |
 | `POST /downloads/{id}/retry` | start a failed or cancelled download again |
 | `GET /users/{name}/info`, `/picture`, `/shares` | ask a user about themselves, browse their files |
 | `GET/PUT /settings` | download and shared folders, port mapping; saved to the config file |

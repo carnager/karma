@@ -153,6 +153,40 @@ pub struct NewDownloads {
     pub username: String,
     /// Remote paths exactly as the user listed them.
     pub files: Vec<String>,
+    /// The files' sizes, in the same order. Not needed for files in search
+    /// results; helps finding other sources.
+    #[serde(default)]
+    pub sizes: Vec<u64>,
+}
+
+/// Get downloads from someone else.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SwitchDownloads {
+    pub ids: Vec<u64>,
+    /// Who; if left out, whoever is the most promising.
+    pub username: Option<String>,
+}
+
+/// Someone else who has the file of a download.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Source {
+    pub username: String,
+    /// Remote path.
+    pub path: String,
+    /// This and the rest as of when they turned up in a search.
+    pub slot_free: bool,
+    pub upload_speed: u32,
+    pub queue_length: u32,
+    /// Whether we gave up on them before.
+    pub tried: bool,
+}
+
+/// Where a download was wanted from at first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Origin {
+    pub username: String,
+    /// Remote path.
+    pub path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -164,6 +198,10 @@ pub struct Download {
     /// Local directory the file is saved in.
     pub directory: String,
     pub state: DownloadState,
+    /// Others known to have the very same file.
+    pub sources: u32,
+    /// Set if it comes from someone else now.
+    pub origin: Option<Origin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -301,6 +339,9 @@ pub struct Settings {
     pub sharing_active: bool,
     /// Whether to have the router forward our port.
     pub port_mapping: bool,
+    /// Whether downloads are moved to someone else who has the very same
+    /// file if their source keeps us waiting.
+    pub switch_sources: bool,
 }
 
 /// A change to the settings; fields left out stay as they are. Paths must
@@ -310,6 +351,7 @@ pub struct SettingsUpdate {
     pub download_directory: Option<String>,
     pub share_directories: Option<Vec<String>>,
     pub port_mapping: Option<bool>,
+    pub switch_sources: Option<bool>,
 }
 
 /// What we share, and whether the shared folders are being scanned.
@@ -475,6 +517,8 @@ mod tests {
             path: "Music\\a.flac".into(),
             directory: "/dl/Music".into(),
             state: DownloadState::Transferring { bytes: 1, size: 2 },
+            sources: 0,
+            origin: None,
         });
         let json = serde_json::to_value(&event).unwrap();
         assert_eq!(json["type"], "download");

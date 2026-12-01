@@ -33,7 +33,7 @@
   const length = $derived(folder.files.reduce((a, f) => a + (f.duration ?? 0), 0));
 
   function downloadAll() {
-    const files = folder.files.map((f) => f.path).filter((p) => !karma.isQueued(folder.username, p));
+    const files = folder.files.filter((f) => !karma.isQueued(folder.username, f.path));
     void karma.download(folder.username, files);
   }
 
@@ -167,7 +167,7 @@
               class="icon-btn"
               aria-label={queued ? "Queued" : `Download ${basename(file.path)}`}
               disabled={queued}
-              onclick={() => karma.download(folder.username, [file.path])}
+              onclick={() => karma.download(folder.username, [file])}
             >
               <Icon name={queued ? "check" : "download"} size={15} />
             </button>

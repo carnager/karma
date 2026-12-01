@@ -5,9 +5,11 @@
 //! downloads to hand back to the client; partial files resume on their own.
 
 mod messages;
+mod sources;
 mod wishes;
 
 pub use messages::{StoredConversation, StoredMessage};
+pub use sources::StoredSource;
 pub use wishes::{StoredWish, StoredWishResult};
 
 use std::path::{Path, PathBuf};
@@ -74,6 +76,22 @@ const MIGRATIONS: &[&str] = &[
         fresh       INTEGER NOT NULL,
         PRIMARY KEY (wish_id, username)
     ) WITHOUT ROWID;",
+    // Where a download was first wanted from, if it's another source now,
+    // and other users who have the file.
+    "ALTER TABLE downloads ADD COLUMN save_as TEXT;
+    ALTER TABLE downloads ADD COLUMN expected_size INTEGER;
+    ALTER TABLE downloads ADD COLUMN origin_username TEXT;
+    ALTER TABLE downloads ADD COLUMN origin_path TEXT;
+    CREATE TABLE download_sources (
+        download_id  INTEGER NOT NULL,
+        username     TEXT NOT NULL,
+        path         TEXT NOT NULL,
+        slot_free    INTEGER NOT NULL,
+        upload_speed INTEGER NOT NULL,
+        queue_length INTEGER NOT NULL,
+        tried_at     INTEGER,
+        PRIMARY KEY (download_id, username, path)
+    ) WITHOUT ROWID;",
 ];
 
 #[derive(Debug, Error)]
@@ -95,9 +113,21 @@ pub enum StoreError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredDownload {
     pub id: DownloadId,
+    /// Where it comes from now.
     pub request: DownloadRequest,
     pub state: DownloadState,
+    /// The file's size, if known before it's offered.
+    pub expected_size: Option<u64>,
+    /// Who it was first wanted from, if that's someone else: user and path.
+    pub origin: Option<(String, String)>,
+    /// Other sources we know of.
+    pub sources: u32,
 }
+
+const DOWNLOAD: &str = "SELECT d.*,
+        (SELECT count(*) FROM download_sources s WHERE s.download_id = d.id
+            AND (s.username <> d.username OR s.path <> d.path)) AS sources
+    FROM downloads d";
 
 pub struct Store {
     conn: Connection,
@@ -142,13 +172,16 @@ impl Store {
         Ok(id_from_row(self.conn.last_insert_rowid()))
     }
 
-    /// Remembers the latest state of a download. Unknown ids are ignored.
+    /// Remembers the latest state of a download. Unknown ids are ignored, and
+    /// so is news about a source it doesn't come from anymore, unless it's
+    /// that it got here.
     pub fn record(&self, update: &DownloadUpdate) -> Result<(), StoreError> {
         let row = StateRow::from(&update.state);
         self.conn.execute(
             "UPDATE downloads SET state = ?2, place = ?3, size = ?4, bytes = ?5,
                  final_path = ?6, reason = ?7, updated_at = ?8
-             WHERE id = ?1",
+             WHERE id = ?1
+                 AND ((username = ?9 AND path = ?10) OR ?2 = 'completed')",
             params![
                 id_to_row(update.id),
                 row.state,
@@ -157,7 +190,9 @@ impl Store {
                 row.bytes,
                 row.final_path,
                 row.reason,
-                now()
+                now(),
+                update.username,
+                update.path
             ],
         )?;
         Ok(())
@@ -166,16 +201,12 @@ impl Store {
     /// Downloads that haven't completed, failed or been cancelled, oldest
     /// first.
     pub fn unfinished(&self) -> Result<Vec<StoredDownload>, StoreError> {
-        self.query(
-            "SELECT * FROM downloads
-             WHERE state NOT IN ('completed', 'failed', 'cancelled')
-             ORDER BY id",
-        )
+        self.query("WHERE state NOT IN ('completed', 'failed', 'cancelled') ORDER BY id")
     }
 
     /// Every download, oldest first.
     pub fn downloads(&self) -> Result<Vec<StoredDownload>, StoreError> {
-        self.query("SELECT * FROM downloads ORDER BY id")
+        self.query("ORDER BY id")
     }
 
     /// Forgets every download in one of `states` (`completed`, `failed`,
@@ -190,6 +221,11 @@ impl Store {
                 ids.push(id_from_row(id?));
             }
         }
+        tx.execute(
+            "DELETE FROM download_sources
+             WHERE download_id NOT IN (SELECT id FROM downloads)",
+            [],
+        )?;
         tx.commit()?;
         ids.sort_unstable();
         Ok(ids)
@@ -197,9 +233,13 @@ impl Store {
 
     /// Forgets a download. Returns whether it existed.
     pub fn remove(&self, id: DownloadId) -> Result<bool, StoreError> {
-        let removed = self
-            .conn
-            .execute("DELETE FROM downloads WHERE id = ?1", [id_to_row(id)])?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM download_sources WHERE download_id = ?1",
+            [id_to_row(id)],
+        )?;
+        let removed = tx.execute("DELETE FROM downloads WHERE id = ?1", [id_to_row(id)])?;
+        tx.commit()?;
         Ok(removed > 0)
     }
 
@@ -207,15 +247,15 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT * FROM downloads WHERE id = ?1",
+                &format!("{DOWNLOAD} WHERE id = ?1"),
                 [id_to_row(id)],
                 read_download,
             )
             .optional()?)
     }
 
-    fn query(&self, sql: &str) -> Result<Vec<StoredDownload>, StoreError> {
-        let mut stmt = self.conn.prepare(sql)?;
+    fn query(&self, rest: &str) -> Result<Vec<StoredDownload>, StoreError> {
+        let mut stmt = self.conn.prepare(&format!("{DOWNLOAD} {rest}"))?;
         let rows = stmt.query_map([], read_download)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -440,14 +480,25 @@ fn read_download(row: &Row<'_>) -> rusqlite::Result<StoredDownload> {
                 .unwrap_or_else(|| format!("unknown state {other}")),
         },
     };
+    let expected_size = row.get::<_, Option<i64>>("expected_size")?.map(to_u64);
+    let origin = row
+        .get::<_, Option<String>>("origin_username")?
+        .zip(row.get::<_, Option<String>>("origin_path")?);
     Ok(StoredDownload {
         id: id_from_row(row.get("id")?),
         request: DownloadRequest {
             username: row.get("username")?,
             path: row.get("path")?,
             directory: PathBuf::from(row.get::<_, String>("directory")?),
+            save_as: row.get("save_as")?,
+            // Someone's file may have changed since we saw it. Another
+            // source's has to be the very same.
+            size: expected_size.filter(|_| origin.is_some()),
         },
         state,
+        expected_size,
+        origin,
+        sources: row.get("sources")?,
     })
 }
 
@@ -483,14 +534,21 @@ mod tests {
             username: "alice".into(),
             path: path.into(),
             directory: PathBuf::from("/dl/Album"),
+            save_as: None,
+            size: None,
         }
     }
 
-    fn update(id: DownloadId, state: DownloadState) -> DownloadUpdate {
+    /// An update as the client would send it, for the download as stored.
+    fn update(store: &Store, id: DownloadId, state: DownloadState) -> DownloadUpdate {
+        let path = store
+            .download(id)
+            .unwrap()
+            .map_or_else(|| "gone".to_owned(), |d| d.request.path);
         DownloadUpdate {
             id,
             username: "alice".into(),
-            path: "x".into(),
+            path,
             state,
         }
     }
@@ -524,7 +582,7 @@ mod tests {
             },
             DownloadState::Cancelled,
         ] {
-            store.record(&update(id, state.clone())).unwrap();
+            store.record(&update(&store, id, state.clone())).unwrap();
             assert_eq!(store.download(id).unwrap().unwrap().state, state);
         }
     }
@@ -541,6 +599,7 @@ mod tests {
             store.add_download(&request("half.flac")).unwrap();
             store
                 .record(&update(
+                    &store,
                     done,
                     DownloadState::Completed {
                         path: "/dl/done.flac".into(),
@@ -550,6 +609,7 @@ mod tests {
                 .unwrap();
             store
                 .record(&update(
+                    &store,
                     failed,
                     DownloadState::Failed {
                         reason: "nope".into(),
@@ -603,6 +663,7 @@ mod tests {
         let waiting = store.add_download(&request("waiting.flac")).unwrap();
         store
             .record(&update(
+                &store,
                 done,
                 DownloadState::Completed {
                     path: "/dl/done.flac".into(),
@@ -612,6 +673,7 @@ mod tests {
             .unwrap();
         store
             .record(&update(
+                &store,
                 failed,
                 DownloadState::Failed {
                     reason: "nope".into(),
@@ -650,7 +712,9 @@ mod tests {
     #[test]
     fn unknown_ids_are_ignored() {
         let store = Store::open_in_memory().unwrap();
-        store.record(&update(42, DownloadState::Cancelled)).unwrap();
+        store
+            .record(&update(&store, 42, DownloadState::Cancelled))
+            .unwrap();
         assert!(store.download(42).unwrap().is_none());
     }
 }

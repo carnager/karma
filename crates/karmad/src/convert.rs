@@ -12,6 +12,11 @@ pub fn download(d: &StoredDownload) -> api::Download {
         path: d.request.path.clone(),
         directory: d.request.directory.to_string_lossy().into_owned(),
         state: download_state(&d.state),
+        sources: d.sources,
+        origin: d
+            .origin
+            .clone()
+            .map(|(username, path)| api::Origin { username, path }),
     }
 }
 

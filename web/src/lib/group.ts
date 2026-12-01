@@ -1,6 +1,6 @@
 // Soulseek is organised by folders (usually albums), so the UI is too.
 
-import { basename, dirname, folderName, isActive, isAudio, quality, type Quality } from "./format";
+import { basename, dirname, folderName, isActive, isAudio, quality, savedName, type Quality } from "./format";
 import type { Download, File, Folder, SearchResult } from "./types";
 
 export interface ResultFolder {
@@ -154,7 +154,8 @@ export function shareTree(folders: Folder[]): TreeNode[] {
 
 export interface TransferGroup {
   key: string;
-  username: string;
+  /** Who its files come from. */
+  usernames: string[];
   /** Local directory. */
   directory: string;
   name: string;
@@ -169,16 +170,16 @@ export interface TransferGroup {
   newest: number;
 }
 
-/** Downloads, one group per user and destination folder. */
+/** Downloads, one group per destination folder; its sources may differ. */
 export function transferGroups(downloads: Iterable<Download>): TransferGroup[] {
   const groups = new Map<string, TransferGroup>();
   for (const d of downloads) {
-    const key = `${d.username}\n${d.directory}`;
+    const key = d.directory;
     let group = groups.get(key);
     if (!group) {
       group = {
         key,
-        username: d.username,
+        usernames: [],
         directory: d.directory,
         name: folderName(d.directory),
         downloads: [],
@@ -192,6 +193,7 @@ export function transferGroups(downloads: Iterable<Download>): TransferGroup[] {
       groups.set(key, group);
     }
     group.downloads.push(d);
+    if (!group.usernames.includes(d.username)) group.usernames.push(d.username);
     group.newest = Math.max(group.newest, d.id);
     const s = d.state;
     if (s.state === "transferring") {
@@ -208,7 +210,7 @@ export function transferGroups(downloads: Iterable<Download>): TransferGroup[] {
     if (isActive(s)) group.active++;
   }
   for (const group of groups.values()) {
-    group.downloads.sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
+    group.downloads.sort((a, b) => savedName(a).localeCompare(savedName(b), undefined, { numeric: true }));
   }
   return [...groups.values()].sort((a, b) => b.newest - a.newest);
 }

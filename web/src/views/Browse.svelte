@@ -313,7 +313,7 @@
               onclick={() =>
                 karma.download(
                   user,
-                  folder.files.map((f) => f.path).filter((p) => !karma.isQueued(user, p)),
+                  folder.files.filter((f) => !karma.isQueued(user, f.path)),
                 )}
             >
               <Icon name={selectedQueued === folder.files.length ? "check" : "download"} size={14} />
@@ -333,7 +333,7 @@
                   class="icon-btn"
                   aria-label={queued ? "Queued" : `Download ${basename(file.path)}`}
                   disabled={queued}
-                  onclick={() => karma.download(user, [file.path])}
+                  onclick={() => karma.download(user, [file])}
                 >
                   <Icon name={queued ? "check" : "download"} size={15} />
                 </button>

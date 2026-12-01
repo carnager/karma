@@ -144,6 +144,8 @@ async fn finished_download_can_be_started_again() {
         username: "alice".into(),
         path: "a.flac".into(),
         directory: std::env::temp_dir(),
+        save_as: None,
+        size: None,
     };
     client.download_with_id(7, request.clone()).unwrap();
     let mut conn = accept_alice(&mut server, &alice).await;

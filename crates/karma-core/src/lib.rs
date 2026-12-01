@@ -7,6 +7,7 @@ pub mod peer;
 pub mod server;
 pub mod session;
 
+pub use client::download;
 pub use client::{
     Client, ClientConfig, ClientEvent, DownloadId, DownloadRequest, DownloadState, DownloadUpdate,
     RequestError, UploadId, UploadState, UploadUpdate,

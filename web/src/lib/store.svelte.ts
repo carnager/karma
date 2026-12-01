@@ -8,6 +8,7 @@ import type {
   DirListing,
   Download,
   Event,
+  File,
   Message,
   Removed,
   Search,
@@ -336,6 +337,8 @@ class Karma {
       const search = await request<Search>("POST", "/searches", { query });
       this.searches = [...this.searches, search];
       this.results.set(search.id, []);
+      // Answers may have come in before this one.
+      await this.loadResults(search.id);
       return search.id;
     } catch (e) {
       this.fail(e);
@@ -346,7 +349,10 @@ class Karma {
   async loadResults(id: number): Promise<void> {
     try {
       const results = await request<SearchResults>("GET", `/searches/${id}`);
-      this.results.set(id, results.results);
+      // Answers that came in while loading aren't in what was loaded.
+      const loaded = new Set(results.results.map((r) => r.username));
+      const meanwhile = (this.results.get(id) ?? []).filter((r) => !loaded.has(r.username));
+      this.results.set(id, [...results.results, ...meanwhile]);
       this.searches = this.searches.map((s) => (s.id === id ? results.search : s));
     } catch (e) {
       if (e instanceof ApiError && e.status === 404) {
@@ -368,11 +374,23 @@ class Karma {
     }
   }
 
-  async download(username: string, files: string[]): Promise<void> {
-    if (files.length === 0) return;
+  /**
+   * Takes a download from the answer to a request. Events tell the same, and
+   * may already have told what happened since.
+   */
+  #takeDownload(download: Download): void {
+    if (this.socket !== "open" || !this.downloads.has(download.id)) {
+      this.downloads.set(download.id, download);
+    }
+  }
+
+  async download(username: string, wanted: File[]): Promise<void> {
+    if (wanted.length === 0) return;
+    const files = wanted.map((f) => f.path);
+    const sizes = wanted.map((f) => f.size);
     try {
-      const added = await request<Download[]>("POST", "/downloads", { username, files });
-      for (const d of added) this.downloads.set(d.id, d);
+      const added = await request<Download[]>("POST", "/downloads", { username, files, sizes });
+      for (const d of added) this.#takeDownload(d);
       this.notify(
         added.length === 1 ? "Added 1 file to transfers" : `Added ${added.length} files to transfers`,
         false,
@@ -395,9 +413,21 @@ class Karma {
   async retryDownload(id: number): Promise<void> {
     try {
       const download = await request<Download>("POST", `/downloads/${id}/retry`);
-      this.downloads.set(download.id, download);
+      this.#takeDownload(download);
     } catch (e) {
       this.fail(e);
+    }
+  }
+
+  /** Gets downloads from someone else; returns how many had another source. */
+  async switchSource(ids: number[]): Promise<number> {
+    try {
+      const switched = await request<Download[]>("POST", "/downloads/switch", { ids });
+      for (const d of switched) this.#takeDownload(d);
+      return switched.length;
+    } catch (e) {
+      this.fail(e);
+      return 0;
     }
   }
 
@@ -547,8 +577,18 @@ class Karma {
     return requestImage(`/users/${encodeURIComponent(username)}/picture`);
   }
 
-  /** Every listed download by `username\npath`, for quick lookups. */
-  #byFile = $derived(new Map([...this.downloads.values()].map((d) => [`${d.username}\n${d.path}`, d])));
+  /**
+   * Every listed download by `username\npath`, for quick lookups: where it
+   * comes from, and where it was wanted from at first.
+   */
+  #byFile = $derived(
+    new Map(
+      [...this.downloads.values()].flatMap((d) => [
+        [`${d.username}\n${d.path}`, d] as const,
+        ...(d.origin ? [[`${d.origin.username}\n${d.origin.path}`, d] as const] : []),
+      ]),
+    ),
+  );
 
   /** The download of a remote file, if it's in the list. */
   downloadOf(username: string, path: string): Download | undefined {

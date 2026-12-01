@@ -60,6 +60,8 @@ async fn start(
             username: "alice".into(),
             path: PATH.into(),
             directory: std::env::temp_dir(),
+            save_as: None,
+            size: None,
         })
         .unwrap();
     server.expect(code::WATCH_USER).await;

@@ -1,4 +1,4 @@
-import type { DownloadState, File } from "./types";
+import type { Download, DownloadState, File } from "./types";
 
 export function bytes(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -72,6 +72,11 @@ export function plural(n: number, one: string, many = `${one}s`): string {
 export function basename(path: string): string {
   const i = path.lastIndexOf("\\");
   return i < 0 ? path : path.slice(i + 1);
+}
+
+/** The name a download is saved under: that of the file wanted at first. */
+export function savedName(d: Download): string {
+  return basename(d.origin?.path ?? d.path);
 }
 
 /** Everything before the last backslash. */

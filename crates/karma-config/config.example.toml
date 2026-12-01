@@ -36,6 +36,10 @@ password = "your-password"
 # How many downloads are requested from peers at once; the rest wait.
 # max_active = 50
 
+# Whether to get a file from someone else who has the very same one when its
+# source goes offline, fails, or keeps us in a queue that doesn't move.
+# switch_sources = true
+
 [shares]
 # Folders shared with other users; the Settings page in the web UI edits
 # this list.

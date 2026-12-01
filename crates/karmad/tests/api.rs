@@ -14,7 +14,7 @@ use karma_portmap::Mapper;
 use karma_proto::peer::{FileAttributes, FileEntry, PeerMessage, SearchResponse};
 use karma_proto::peer_init::PeerInit;
 use karma_proto::server::code;
-use karma_proto::types::{ConnectionType, Secret};
+use karma_proto::types::{ConnectionType, Secret, UserStatus};
 use karma_proto::wire::Reader;
 use karma_store::Store;
 use karma_testkit::{FakeServer, TIMEOUT, closed_port};
@@ -39,6 +39,8 @@ fn config(server: SocketAddr, download_dir: &std::path::Path) -> DaemonConfig {
         client: ClientConfig::default(),
         port_mapping: false,
         mapper: Mapper::nowhere(),
+        switch_sources: true,
+        patience: karmad::Patience::default(),
         download_dir: download_dir.to_owned(),
         share_dirs: Vec::new(),
         config_path: None,
@@ -1078,4 +1080,165 @@ async fn wishes_keep_the_pace_and_take_turns() {
     for query in ["second", "first"] {
         assert_eq!(searched(&mut server, code::WISHLIST_SEARCH).await.1, query);
     }
+}
+
+/// Starts a search that `results` answer, and waits for the answers.
+async fn search_with(h: &mut Harness, results: &[(&str, &[&str])]) -> Vec<TcpStream> {
+    let (_, search) = authed(
+        &h.router,
+        "POST",
+        "/api/v1/searches",
+        Some(json!({"query": "song"})),
+    )
+    .await;
+    let (token, _) = searched(&mut h.server, code::FILE_SEARCH).await;
+    let mut peers = Vec::new();
+    for (username, files) in results {
+        peers.push(deliver(h, username, token, files).await);
+    }
+    let uri = format!("/api/v1/searches/{}", search["id"]);
+    let count = results.len();
+    poll(&h.router, &uri, |b| b["search"]["responses"] == count).await;
+    peers
+}
+
+async fn download_from(h: &Harness, username: &str, path: &str) -> String {
+    let (status, added) = authed(
+        &h.router,
+        "POST",
+        "/api/v1/downloads",
+        Some(json!({"username": username, "files": [path]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    added[0]["id"].to_string()
+}
+
+/// Waits for the only download to be at `username`.
+async fn at_source(h: &Harness, username: &str) -> Value {
+    let list = poll(&h.router, "/api/v1/downloads", |b| {
+        b[0]["username"] == username
+    })
+    .await;
+    list[0].clone()
+}
+
+const SONG: &[&str] = &["A\\Album\\1 Song.flac"];
+
+#[tokio::test]
+async fn gets_files_from_someone_else_when_a_source_fails() {
+    let mut h = connected().await;
+    let mut peers = search_with(
+        &mut h,
+        &[
+            ("alice", SONG),
+            ("bob", &["B\\1 song.flac"]),
+            ("carol", &["C\\other.flac"]),
+        ],
+    )
+    .await;
+    let id = download_from(&h, "alice", SONG[0]).await;
+    let (_, sources) = authed(
+        &h.router,
+        "GET",
+        &format!("/api/v1/downloads/{id}/sources"),
+        None,
+    )
+    .await;
+    assert_eq!(sources.as_array().unwrap().len(), 1);
+    assert_eq!(sources[0]["username"], "bob");
+    assert_eq!(sources[0]["tried"], false);
+
+    // Alice doesn't have it after all.
+    let denied = |path: &str| {
+        PeerMessage::UploadDenied {
+            path: path.into(),
+            reason: "File not shared.".into(),
+        }
+        .to_frame()
+    };
+    peers[0].write_all(&denied(SONG[0])).await.unwrap();
+    let d = at_source(&h, "bob").await;
+    assert_eq!(d["path"], "B\\1 song.flac");
+    assert_eq!(d["origin"], json!({"username": "alice", "path": SONG[0]}));
+    assert!(d["directory"].as_str().unwrap().ends_with("/Album"));
+
+    // Neither does bob, and alice was asked a moment ago: that's it.
+    peers[1].write_all(&denied("B\\1 song.flac")).await.unwrap();
+    let list = poll(&h.router, "/api/v1/downloads", |b| {
+        b[0]["state"]["state"] == "failed"
+    })
+    .await;
+    assert_eq!(list[0]["username"], "bob");
+
+    // By hand it can go back to her.
+    let (status, switched) = authed(
+        &h.router,
+        "POST",
+        "/api/v1/downloads/switch",
+        Some(json!({"ids": [list[0]["id"], 999], "username": "alice"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(switched[0]["username"], "alice");
+    assert_eq!(switched[0]["origin"], Value::Null);
+    let (_, switched) = authed(
+        &h.router,
+        "POST",
+        "/api/v1/downloads/switch",
+        Some(json!({"ids": [list[0]["id"]], "username": "nobody"})),
+    )
+    .await;
+    assert_eq!(switched, json!([]));
+}
+
+#[tokio::test]
+async fn loses_patience_with_users_who_are_offline() {
+    let server = FakeServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(server.addr, dir.path());
+    config.patience.gone = Duration::from_millis(300);
+    config.patience.tick = Duration::from_millis(50);
+    let daemon = Daemon::new(config, Store::open_in_memory().unwrap());
+    daemon.spawn();
+    wait_for(&daemon, "connected").await;
+    let router = api::router(daemon.clone(), TOKEN);
+    let mut h = Harness {
+        daemon,
+        router,
+        server,
+        _dir: dir,
+    };
+    let peers = search_with(&mut h, &[("alice", SONG), ("bob", &["B\\1 song.flac"])]).await;
+    // Off by request, nothing happens.
+    let off = json!({"switch_sources": false});
+    let (_, settings) = authed(&h.router, "PUT", "/api/v1/settings", Some(off)).await;
+    assert_eq!(settings["switch_sources"], false);
+    download_from(&h, "alice", SONG[0]).await;
+    h.server.send_user_status("alice", UserStatus::Offline);
+    poll(&h.router, "/api/v1/downloads", |b| {
+        b[0]["state"]["state"] == "offline"
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    at_source(&h, "alice").await;
+
+    let on = json!({"switch_sources": true});
+    authed(&h.router, "PUT", "/api/v1/settings", Some(on)).await;
+    let d = at_source(&h, "bob").await;
+    assert_eq!(d["origin"]["username"], "alice");
+    drop(peers);
+}
+
+#[tokio::test]
+async fn sizes_have_to_match_the_files() {
+    let h = connected().await;
+    let (status, _) = authed(
+        &h.router,
+        "POST",
+        "/api/v1/downloads",
+        Some(json!({"username": "alice", "files": ["a", "b"], "sizes": [1]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

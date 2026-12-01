@@ -211,6 +211,26 @@
         </div>
         <button class="btn-outline" disabled={saving} onclick={() => (picking = "download")}>Change…</button>
       </div>
+      <label class="mt-3 flex cursor-pointer items-start gap-2.5 text-[13px]">
+        <input
+          type="checkbox"
+          class="mt-0.5 size-4 accent-[var(--accent)]"
+          disabled={saving}
+          checked={settings.switch_sources}
+          onchange={(e) =>
+            save(
+              { switch_sources: e.currentTarget.checked },
+              e.currentTarget.checked ? "Switching sources turned on" : "Switching sources turned off",
+            )}
+        />
+        <span>
+          Switch to someone else when a source keeps you waiting
+          <span class="block text-[12px] text-muted">
+            After 5 minutes offline, 30 minutes in a queue that doesn't move, or a failure, and only to the very same
+            file.
+          </span>
+        </span>
+      </label>
     </section>
 
     <section class="card mt-4 p-4">

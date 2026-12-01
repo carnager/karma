@@ -56,6 +56,8 @@ fn config(server: SocketAddr, gateway: Option<SocketAddr>) -> DaemonConfig {
             gateway,
             ..Mapper::nowhere()
         },
+        switch_sources: true,
+        patience: karmad::Patience::default(),
         download_dir: std::env::temp_dir(),
         share_dirs: Vec::new(),
         config_path: None,

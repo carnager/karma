@@ -86,10 +86,8 @@ impl Daemon {
                 "that's on the wishlist already".into(),
             ));
         };
-        if let Ok(client) = self.client()
-            && let Ok(token) = client.search(&query)
-        {
-            self.wish_started(token, added.id)?;
+        if let Ok(client) = self.client() {
+            self.start_wish(added.id, || client.search(&query).ok())?;
         }
         self.wishes.poke.notify_one();
         self.publish_wish(added.id)
@@ -144,10 +142,14 @@ impl Daemon {
         Ok(Some(found))
     }
 
-    /// Answers to `token` are for this wish from now on.
-    fn wish_started(&self, token: u32, id: i64) -> Result<(), DaemonError> {
+    /// Starts a search whose answers are for this wish.
+    fn start_wish(&self, id: i64, search: impl FnOnce() -> Option<u32>) -> Result<(), DaemonError> {
         {
+            // Held until it's listed, so no answer can come in before that.
             let mut searches = lock(&self.wishes.searches);
+            let Some(token) = search() else {
+                return Ok(());
+            };
             searches.retain(|_, wish| *wish != id);
             searches.insert(token, id);
         }
@@ -256,11 +258,8 @@ impl Daemon {
         {
             return Ok(Some(wait));
         }
-        let token = client
-            .wishlist_search(&next.query)
-            .map_err(|_| DaemonError::NotConnected)?;
         debug!(query = next.query, "searching for a wish");
-        self.wish_started(token, next.id)?;
+        self.start_wish(next.id, || client.wishlist_search(&next.query).ok())?;
         self.publish_wish(next.id)?;
         Ok(Some(interval))
     }

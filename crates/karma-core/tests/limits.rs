@@ -63,6 +63,8 @@ fn request(path: &str) -> DownloadRequest {
         username: "alice".into(),
         path: path.into(),
         directory: std::env::temp_dir(),
+        save_as: None,
+        size: None,
     }
 }
 

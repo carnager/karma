@@ -2,6 +2,7 @@
 
 mod messages;
 mod ports;
+mod sources;
 mod wishes;
 
 use std::collections::BTreeMap;
@@ -27,7 +28,10 @@ use tokio::sync::{Notify, broadcast, mpsc};
 use tracing::{info, warn};
 
 use crate::{convert, settings};
+pub use sources::Patience;
+
 use ports::Ports;
+use sources::Sources;
 use wishes::Wishes;
 
 /// First pause before reconnecting; doubles up to [`MAX_RETRY_DELAY`].
@@ -44,6 +48,10 @@ pub struct DaemonConfig {
     /// Whether to have the router forward our port, and how to reach it.
     pub port_mapping: bool,
     pub mapper: Mapper,
+    /// Whether to get files from someone else if their source keeps us
+    /// waiting, and how long that may take.
+    pub switch_sources: bool,
+    pub patience: Patience,
     /// Downloads go to a subfolder of this, named after the remote folder.
     pub download_dir: PathBuf,
     /// Folders to share once sharing exists.
@@ -131,6 +139,7 @@ pub struct Daemon {
     findable: AtomicBool,
     ports: Ports,
     wishes: Wishes,
+    sources: Sources,
     searches: Mutex<BTreeMap<u32, SearchEntry>>,
     events: broadcast::Sender<api::Event>,
     started: Instant,
@@ -173,6 +182,7 @@ impl Daemon {
         };
         Arc::new(Self {
             ports: Ports::new(config.port_mapping),
+            sources: Sources::new(config.switch_sources),
             config,
             paths: Mutex::new(paths),
             shares: Mutex::new(Shares {
@@ -200,6 +210,7 @@ impl Daemon {
         tokio::spawn(Arc::clone(self).scan_shares());
         tokio::spawn(Arc::clone(self).forward_port());
         tokio::spawn(Arc::clone(self).search_wishes());
+        tokio::spawn(Arc::clone(self).watch_sources());
         tokio::spawn(Arc::clone(self).run())
     }
 
@@ -251,8 +262,10 @@ impl Daemon {
         if query.is_empty() {
             return Err(DaemonError::BadRequest("the search query is empty".into()));
         }
-        let id = self
-            .client()?
+        let client = self.client()?;
+        // Held until it's listed, so no answer can come in before that.
+        let mut searches = lock(&self.searches);
+        let id = client
             .search(query)
             .map_err(|_| DaemonError::NotConnected)?;
         let entry = SearchEntry {
@@ -262,7 +275,7 @@ impl Daemon {
             files: 0,
         };
         let summary = entry.summary(id);
-        lock(&self.searches).insert(id, entry);
+        searches.insert(id, entry);
         Ok(summary)
     }
 
@@ -306,24 +319,40 @@ impl Daemon {
         if new.files.is_empty() || new.files.iter().any(|f| f.trim().is_empty()) {
             return Err(DaemonError::BadRequest("no files, or an empty path".into()));
         }
+        if !new.sizes.is_empty() && new.sizes.len() != new.files.len() {
+            return Err(DaemonError::BadRequest(
+                "there must be as many sizes as files, or none".into(),
+            ));
+        }
         let client = lock(&self.client).clone();
         let mut added = Vec::with_capacity(new.files.len());
+        let mut sizes = new.sizes.into_iter();
         for path in new.files {
+            let size = sizes
+                .next()
+                .or_else(|| self.size_from_searches(&new.username, &path));
             let mut directory = lock(&self.paths).download.clone();
             if let Some(folder) = safe_folder_name(&path) {
                 directory.push(folder);
             }
-            let request = DownloadRequest {
-                username: new.username.clone(),
-                path,
-                directory,
+            let request = DownloadRequest::new(new.username.clone(), path, directory);
+            let get = |id| -> Result<_, DaemonError> {
+                lock(&self.store)
+                    .download(id)?
+                    .ok_or(DaemonError::NotFound("download"))
             };
-            let store = lock(&self.store);
-            let id = store.add_download(&request)?;
-            let stored = store
-                .download(id)?
-                .ok_or(DaemonError::NotFound("download"))?;
-            drop(store);
+            let id = {
+                let store = lock(&self.store);
+                let id = store.add_download(&request)?;
+                if let Some(size) = size {
+                    store.expect_size(id, size)?;
+                }
+                id
+            };
+            let mut stored = get(id)?;
+            if self.look_for_sources(&stored)? {
+                stored = get(id)?;
+            }
             let download = convert::download(&stored);
             self.publish(api::Event::Download(download.clone()));
             if let Some(client) = &client {
@@ -415,6 +444,7 @@ impl Daemon {
                 .collect(),
             sharing_active: !paths.shares.is_empty(),
             port_mapping: self.ports.is_enabled(),
+            switch_sources: self.sources.is_enabled(),
         }
     }
 
@@ -449,6 +479,9 @@ impl Daemon {
             if let Some(enabled) = update.port_mapping {
                 karma_config::edit::set_port_mapping(config, enabled).map_err(saved)?;
             }
+            if let Some(enabled) = update.switch_sources {
+                karma_config::edit::set_switch_sources(config, enabled).map_err(saved)?;
+            }
         }
         {
             let mut paths = lock(&self.paths);
@@ -464,6 +497,9 @@ impl Daemon {
         }
         if let Some(enabled) = update.port_mapping {
             self.set_port_mapping(enabled);
+        }
+        if let Some(enabled) = update.switch_sources {
+            self.sources.set_enabled(enabled);
         }
         let settings = self.settings();
         self.publish(api::Event::Settings(settings.clone()));
@@ -714,6 +750,7 @@ impl Daemon {
                     self.set_connection(api::Connection::Connected, Some(port));
                     self.listening(port, info.own_ip);
                     self.wishes_connected();
+                    self.sources.reset();
                     self.restore_downloads(&client);
                     let ended = self.pump(events).await;
                     *lock(&self.client) = None;
@@ -797,6 +834,12 @@ impl Daemon {
                     // Removed downloads report their cancellation; stay quiet.
                     if let Ok(Some(stored)) = stored {
                         self.publish(api::Event::Download(convert::download(&stored)));
+                        // News about the source it comes from now.
+                        if stored.request.username == update.username
+                            && stored.request.path == update.path
+                        {
+                            self.watch_source(&update);
+                        }
                     }
                 }
                 ClientEvent::SearchResult { username, response } => {

@@ -5,7 +5,7 @@ mod common;
 use std::path::Path;
 
 use common::{FakeServer, TIMEOUT, client, listen_addr};
-use karma_core::{ClientEvent, DownloadRequest, DownloadState, PeerConnection, peer};
+use karma_core::{ClientEvent, DownloadRequest, DownloadState, PeerConnection, download, peer};
 use karma_proto::peer::{PeerMessage, TransferDirection};
 use karma_proto::peer_init::PeerInit;
 use karma_proto::server::code;
@@ -100,11 +100,15 @@ async fn upload(client_addr: std::net::SocketAddr, token: u32, data: &[u8]) -> u
     offset
 }
 
+fn alices_part(dir: &Path) -> std::path::PathBuf {
+    download::part_path(&dir.join("01 - Song.flac"), "alice", PATH)
+}
+
 async fn full_download(existing_part: Option<&[u8]>) -> (u64, Vec<u8>, tempfile::TempDir) {
     let data = content(300_000);
     let dir = tempfile::tempdir().unwrap();
     if let Some(part) = existing_part {
-        std::fs::write(dir.path().join("01 - Song.flac.part"), part).unwrap();
+        std::fs::write(alices_part(dir.path()), part).unwrap();
     }
     let mut server = FakeServer::start().await;
     let (client, mut events) = client(&server).await;
@@ -115,6 +119,8 @@ async fn full_download(existing_part: Option<&[u8]>) -> (u64, Vec<u8>, tempfile:
             username: "alice".into(),
             path: PATH.into(),
             directory: dir.path().to_owned(),
+            save_as: None,
+            size: None,
         })
         .unwrap();
     assert_eq!(next_state(&mut events).await, DownloadState::Waiting);
@@ -170,7 +176,7 @@ async fn full_download(existing_part: Option<&[u8]>) -> (u64, Vec<u8>, tempfile:
     assert_eq!(size, data.len() as u64);
     assert_eq!(path, dir.path().join("01 - Song.flac"));
     let written = std::fs::read(&path).unwrap();
-    assert!(!Path::new(&format!("{}.part", path.display())).exists());
+    assert!(!alices_part(dir.path()).exists());
     assert_eq!(written, data);
     (offset, written, dir)
 }
@@ -200,6 +206,8 @@ async fn denied_download_fails_with_reason() {
             username: "alice".into(),
             path: PATH.into(),
             directory: dir.path().to_owned(),
+            save_as: None,
+            size: None,
         })
         .unwrap();
     let mut conn = connect_alice(&mut server, &alice).await;
@@ -230,6 +238,8 @@ async fn refuses_requests_for_files_we_do_not_share() {
             username: "alice".into(),
             path: PATH.into(),
             directory: dir.path().to_owned(),
+            save_as: None,
+            size: None,
         })
         .unwrap();
     let mut conn = connect_alice(&mut server, &alice).await;

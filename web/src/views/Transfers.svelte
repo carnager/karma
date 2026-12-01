@@ -5,8 +5,8 @@
   import Segments from "../components/Segments.svelte";
   import Throughput from "../components/Throughput.svelte";
   import UploadList from "../components/UploadList.svelte";
-  import { basename, bytes, eta, isActive, isFinished, speed, stateLabel } from "../lib/format";
-  import { transferGroups } from "../lib/group";
+  import { bytes, eta, isActive, isFinished, plural, savedName, speed, stateLabel } from "../lib/format";
+  import { transferGroups, type TransferGroup } from "../lib/group";
   import { karma } from "../lib/store.svelte";
   import type { Download } from "../lib/types";
 
@@ -91,6 +91,40 @@
     for (const d of downloads) {
       if (d.state.state === "failed" || d.state.state === "cancelled") void karma.retryDownload(d.id);
     }
+  }
+
+  /** Files that could come from someone else: not done, and not on their way. */
+  function pending(downloads: Download[]): Download[] {
+    return downloads.filter(
+      (d) => !["completed", "cancelled", "transferring", "starting"].includes(d.state.state),
+    );
+  }
+
+  /** Groups we're searching other sources for. */
+  let looking = $state<Record<string, boolean>>({});
+
+  /** How long answers to a search take to come in. */
+  const ANSWERS_MS = 8000;
+
+  /** Gets the rest of a folder from someone else, searching if need be. */
+  async function elsewhere(group: TransferGroup) {
+    const ids = pending(group.downloads).map((d) => d.id);
+    let switched = await karma.switchSource(ids);
+    if (switched === 0) {
+      looking[group.key] = true;
+      // Words only: punctuation and years in brackets find less.
+      const words = group.name.replace(/[[({].*?[\])}]/g, " ").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+      if (words && (await karma.search(words)) != null) {
+        await new Promise((done) => setTimeout(done, ANSWERS_MS));
+        switched = await karma.switchSource(ids);
+      }
+      looking[group.key] = false;
+    }
+    karma.notify(
+      switched > 0
+        ? `Getting ${plural(switched, "file")} from someone else`
+        : `Nobody else with the very same files turned up for “${group.name}”`,
+    );
   }
 
   function removeAll(downloads: Download[]) {
@@ -189,8 +223,13 @@
                 <h3 class="truncate font-medium">{group.name}</h3>
                 <a
                   class="pointer-events-auto max-w-40 shrink-0 truncate text-[12px] text-muted hover:text-accent"
-                  href="#/browse/{encodeURIComponent(group.username)}">{group.username}</a
+                  href="#/browse/{encodeURIComponent(group.usernames[0] ?? '')}">{group.usernames[0]}</a
                 >
+                {#if group.usernames.length > 1}
+                  <span class="num shrink-0 text-[12px] text-muted" title={group.usernames.join(", ")}>
+                    +{group.usernames.length - 1}
+                  </span>
+                {/if}
                 <span class="num ml-auto hidden shrink-0 text-[12px] sm:block">
                   {#if groupRate > 0}<span class="font-medium">{speed(groupRate)}</span>{/if}
                 </span>
@@ -211,6 +250,22 @@
               </div>
             </div>
             <div class="relative flex shrink-0 gap-0.5">
+              {#if pending(group.downloads).length > 0}
+                {@const known = pending(group.downloads).some((d) => d.sources > 0)}
+                <button
+                  class="icon-btn"
+                  aria-label={known ? "Get the rest from someone else" : "Look for others who have it"}
+                  title={known ? "Get the rest from someone else" : "Look for others who have it"}
+                  disabled={looking[group.key]}
+                  onclick={() => elsewhere(group)}
+                >
+                  {#if looking[group.key]}
+                    <span class="size-3.5 animate-spin rounded-full border-2 border-line border-t-accent"></span>
+                  {:else}
+                    <Icon name="swap" size={15} />
+                  {/if}
+                </button>
+              {/if}
               {#if group.failed}
                 <button class="icon-btn" aria-label="Retry failed files" title="Retry failed" onclick={() => retryAll(group.downloads)}>
                   <Icon name="retry" size={15} />
@@ -226,7 +281,14 @@
               {#each group.downloads as d (d.id)}
                 {@const rate = karma.rates.get(d.id)}
                 <li class="grid grid-cols-[1fr_auto] items-center gap-x-3 border-b border-line/60 px-3 py-1.5 pl-10 text-[13px] last:border-0 sm:grid-cols-[1fr_10rem_15rem_auto]">
-                  <span class="min-w-0 truncate" title={d.path}>{basename(d.path)}</span>
+                  <span class="min-w-0">
+                    <span class="block truncate" title={d.path}>{savedName(d)}</span>
+                    {#if d.origin || group.usernames.length > 1}
+                      <span class="block truncate text-[11px] text-muted">
+                        from {d.username}{d.origin ? ` instead of ${d.origin.username}` : ""}
+                      </span>
+                    {/if}
+                  </span>
                   <span class="hidden sm:block">
                     {#if d.state.state === "transferring"}
                       <Progress value={fraction(d)} tone={tone(d)} />
@@ -243,13 +305,13 @@
                   </span>
                   <span class="flex gap-0.5">
                     {#if d.state.state === "failed" || d.state.state === "cancelled"}
-                      <button class="icon-btn" aria-label="Retry {basename(d.path)}" title={detail(d) ?? "Retry"} onclick={() => karma.retryDownload(d.id)}>
+                      <button class="icon-btn" aria-label="Retry {savedName(d)}" title={detail(d) ?? "Retry"} onclick={() => karma.retryDownload(d.id)}>
                         <Icon name="retry" size={14} />
                       </button>
                     {/if}
                     <button
                       class="icon-btn"
-                      aria-label="{isFinished(d.state) ? 'Remove' : 'Cancel'} {basename(d.path)}"
+                      aria-label="{isFinished(d.state) ? 'Remove' : 'Cancel'} {savedName(d)}"
                       title={isFinished(d.state) ? "Remove" : "Cancel"}
                       onclick={() => karma.removeDownload(d.id)}
                     >

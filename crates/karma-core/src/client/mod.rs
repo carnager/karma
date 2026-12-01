@@ -104,6 +104,38 @@ pub struct DownloadRequest {
     pub path: String,
     /// Directory the file is saved in, under its remote basename.
     pub directory: PathBuf,
+    /// Name to save it under instead.
+    pub save_as: Option<String>,
+    /// Only this many bytes will do; anything else isn't the same file.
+    pub size: Option<u64>,
+}
+
+impl DownloadRequest {
+    #[must_use]
+    pub fn new(
+        username: impl Into<String>,
+        path: impl Into<String>,
+        directory: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            username: username.into(),
+            path: path.into(),
+            directory: directory.into(),
+            save_as: None,
+            size: None,
+        }
+    }
+
+    fn destination(&self) -> PathBuf {
+        download::destination(
+            &self.directory,
+            self.save_as.as_deref().unwrap_or(&self.path),
+        )
+    }
+
+    fn part(&self) -> PathBuf {
+        download::part_path(&self.destination(), &self.username, &self.path)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,6 +239,11 @@ enum Command {
         wishlist: bool,
     },
     Download {
+        id: DownloadId,
+        request: DownloadRequest,
+    },
+    /// Get a download from another source instead.
+    Replace {
         id: DownloadId,
         request: DownloadRequest,
     },
@@ -336,6 +373,17 @@ impl Client {
             .next_download
             .fetch_max(id + 1, Ordering::Relaxed);
         self.command(Command::Download { id, request })
+    }
+
+    /// Gets a download from another source: whatever the old one is doing
+    /// ends, and what it sent so far is thrown away. A download that just
+    /// completed stays completed.
+    pub fn replace_download(
+        &self,
+        id: DownloadId,
+        request: DownloadRequest,
+    ) -> Result<(), SessionClosed> {
+        self.command(Command::Replace { id, request })
     }
 
     /// Stops a download. A partial file stays on disk so a later download of
@@ -487,9 +535,7 @@ enum Link {
 }
 
 struct Download {
-    username: String,
-    path: String,
-    directory: PathBuf,
+    request: DownloadRequest,
     state: DownloadState,
     /// The uploader's token for the current transfer attempt.
     token: Option<u32>,
@@ -677,28 +723,9 @@ impl Actor {
                     warn!(id, "ignoring download with an id already in use");
                     return;
                 }
-                let DownloadRequest {
-                    username,
-                    path,
-                    directory,
-                } = request;
-                self.downloads.insert(
-                    id,
-                    Download {
-                        username,
-                        path,
-                        directory,
-                        state: DownloadState::Waiting,
-                        token: None,
-                        task: None,
-                        retries: 0,
-                        connect_failures: 0,
-                    },
-                );
-                self.emit_download(id).await;
-                self.watch(id);
-                self.queue_changed = true;
+                self.add_download(id, request).await;
             }
+            Command::Replace { id, request } => self.replace(id, request).await,
             Command::Browse { username, reply } => {
                 if add_waiter(&mut self.browses, &username, reply) {
                     self.send_to(&username, PeerMessage::SharedFileListRequest);
@@ -753,6 +780,43 @@ impl Actor {
         }
     }
 
+    async fn add_download(&mut self, id: DownloadId, request: DownloadRequest) {
+        self.downloads.insert(
+            id,
+            Download {
+                request,
+                state: DownloadState::Waiting,
+                token: None,
+                task: None,
+                retries: 0,
+                connect_failures: 0,
+            },
+        );
+        self.emit_download(id).await;
+        self.watch(id);
+        self.queue_changed = true;
+    }
+
+    async fn replace(&mut self, id: DownloadId, request: DownloadRequest) {
+        if let Some(old) = self.downloads.get_mut(&id) {
+            if matches!(old.state, DownloadState::Completed { .. }) {
+                return self.emit_download(id).await;
+            }
+            if let Some(task) = old.task.take() {
+                task.abort();
+            }
+            // Nobody will resume it.
+            let part = old.request.part();
+            if part != request.part() {
+                let _ = tokio::fs::remove_file(part).await;
+            }
+            let username = old.request.username.clone();
+            self.downloads.remove(&id);
+            self.unwatch_unneeded(username);
+        }
+        self.add_download(id, request).await;
+    }
+
     /// Starts waiting downloads, oldest first, while slots are free.
     async fn start_waiting(&mut self) {
         let active = self
@@ -773,7 +837,7 @@ impl Actor {
             let user_offline = self
                 .downloads
                 .get(&id)
-                .is_some_and(|d| self.offline.contains(&d.username));
+                .is_some_and(|d| self.offline.contains(&d.request.username));
             if user_offline {
                 self.set_state(id, DownloadState::Offline).await;
             } else if started < free {
@@ -788,7 +852,10 @@ impl Actor {
         let Some(download) = self.downloads.get(&id) else {
             return;
         };
-        let (username, path) = (download.username.clone(), download.path.clone());
+        let (username, path) = (
+            download.request.username.clone(),
+            download.request.path.clone(),
+        );
         self.send_to(&username, PeerMessage::QueueUpload { path: path.clone() });
         self.send_to(&username, PeerMessage::PlaceInQueueRequest { path });
         let state = if matches!(self.peers.get(&username), Some(Link::Up { .. })) {
@@ -799,6 +866,7 @@ impl Actor {
         self.set_state(id, state).await;
     }
 
+    #[allow(clippy::too_many_lines, reason = "one flat match arm per message")]
     async fn on_internal(&mut self, internal: Internal) {
         match internal {
             Internal::Connected { username, result } => match result {
@@ -846,6 +914,10 @@ impl Actor {
                     Ok(path) => {
                         self.set_state(id, DownloadState::Completed { path, size })
                             .await;
+                    }
+                    // Trying again doesn't fix our disk.
+                    Err(reason) if download::is_local_failure(&reason) => {
+                        self.set_state(id, DownloadState::Failed { reason }).await;
                     }
                     Err(reason) => self.retry_or_fail(id, reason).await,
                 }
@@ -1086,9 +1158,19 @@ impl Actor {
 
     /// The peer is ready to send us `path`: accept if we still want it.
     async fn on_upload_offer(&mut self, username: &str, token: u32, path: &str, size: Option<u64>) {
-        let accept = self.find_download(username, path, |s| {
+        let mut accept = self.find_download(username, path, |s| {
             s.is_active() && !matches!(s, DownloadState::Transferring { .. })
         });
+        let wanted = accept
+            .and_then(|id| self.downloads.get(&id))
+            .and_then(|d| d.request.size);
+        if let (Some(id), Some(wanted)) = (accept, wanted)
+            && size != Some(wanted)
+        {
+            accept = None;
+            let reason = "this source has another file by that name".to_owned();
+            self.set_state(id, DownloadState::Failed { reason }).await;
+        }
         let reply = PeerMessage::TransferResponse {
             token,
             allowed: accept.is_some(),
@@ -1112,7 +1194,7 @@ impl Actor {
 
     fn on_file_connection(&mut self, username: &str, token: u32, stream: TcpStream) {
         let found = self.downloads.iter_mut().find(|(_, d)| {
-            d.username == username
+            d.request.username == username
                 && d.token == Some(token)
                 && matches!(d.state, DownloadState::Starting { .. })
         });
@@ -1127,13 +1209,13 @@ impl Actor {
             unreachable!("matched above");
         };
         download.state = DownloadState::Transferring { bytes: 0, size };
-        let final_path = download::destination(&download.directory, &download.path);
+        let (part, final_path) = (download.request.part(), download.request.destination());
         let internal = self.internal_tx.clone();
         let task = tokio::spawn(async move {
             let progress = |bytes| {
                 let _ = internal.send(Internal::Progress { id, bytes });
             };
-            let result = download::receive(stream, &final_path, size, progress)
+            let result = download::receive(stream, &part, &final_path, size, progress)
                 .await
                 .map_err(|e| e.to_string());
             let _ = internal.send(Internal::Finished { id, result });
@@ -1149,7 +1231,9 @@ impl Actor {
     ) -> Option<DownloadId> {
         self.downloads
             .iter()
-            .find(|(_, d)| d.username == username && d.path == path && state(&d.state))
+            .find(|(_, d)| {
+                d.request.username == username && d.request.path == path && state(&d.state)
+            })
             .map(|(id, _)| *id)
     }
 
@@ -1160,7 +1244,7 @@ impl Actor {
     ) -> Vec<DownloadId> {
         self.downloads
             .iter()
-            .filter(|(_, d)| d.username == username && state(&d.state))
+            .filter(|(_, d)| d.request.username == username && state(&d.state))
             .map(|(id, _)| *id)
             .collect()
     }
@@ -1177,7 +1261,9 @@ impl Actor {
         self.emit_download(id).await;
         if finished {
             self.queue_changed = true;
-            self.unwatch_if_done(id);
+            if let Some(username) = self.downloads.get(&id).map(|d| d.request.username.clone()) {
+                self.unwatch_unneeded(username);
+            }
         }
     }
 
@@ -1186,22 +1272,18 @@ impl Actor {
         let Some(download) = self.downloads.get(&id) else {
             return;
         };
-        if self.watched.insert(download.username.clone()) {
-            let username = download.username.clone();
+        if self.watched.insert(download.request.username.clone()) {
+            let username = download.request.username.clone();
             let _ = self.session.send(ServerRequest::WatchUser { username });
         }
     }
 
-    /// Stops watching the download's user once none of their downloads is
-    /// left.
-    fn unwatch_if_done(&mut self, id: DownloadId) {
-        let Some(username) = self.downloads.get(&id).map(|d| d.username.clone()) else {
-            return;
-        };
+    /// Stops watching a user once none of their downloads is left.
+    fn unwatch_unneeded(&mut self, username: String) {
         let pending = self
             .downloads
             .values()
-            .any(|d| d.username == username && !d.state.is_finished());
+            .any(|d| d.request.username == username && !d.state.is_finished());
         if !pending && self.watched.remove(&username) {
             self.offline.remove(&username);
             self.came_online.remove(&username);
@@ -1259,8 +1341,8 @@ impl Actor {
         if let Some(d) = self.downloads.get(&id) {
             let update = DownloadUpdate {
                 id,
-                username: d.username.clone(),
-                path: d.path.clone(),
+                username: d.request.username.clone(),
+                path: d.request.path.clone(),
                 state: d.state.clone(),
             };
             self.emit(ClientEvent::Download(update)).await;
@@ -1316,7 +1398,7 @@ impl Actor {
             || self
                 .downloads
                 .values()
-                .any(|d| d.username == username && d.state.is_active())
+                .any(|d| d.request.username == username && d.state.is_active())
     }
 
     /// Frees a connection slot for `username` if we're at the limit, by

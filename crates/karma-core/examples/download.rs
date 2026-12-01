@@ -126,6 +126,8 @@ async fn run() -> Result<(), String> {
                 username: user.clone(),
                 path: path.clone(),
                 directory,
+                save_as: None,
+                size: None,
             };
             let id = store.add_download(&request).map_err(|e| e.to_string())?;
             println!("#{id} added: {path}");

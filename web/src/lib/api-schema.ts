@@ -125,6 +125,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/downloads/switch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Get downloads from someone else who has the very same files. Answers
+         *     with those that were switched; others have no other source, or are done.
+         */
+        post: operations["switch_downloads"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/downloads/{id}": {
         parameters: {
             query?: never;
@@ -156,6 +176,26 @@ export interface paths {
         put?: never;
         /** Start a failed or cancelled download again. A partial file resumes. */
         post: operations["retry_download"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/downloads/{id}/sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Others who have the very same file as a download, the most promising
+         *     first. They come from search results, so searching finds more.
+         */
+        get: operations["download_sources"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -490,8 +530,14 @@ export interface components {
             directory: string;
             /** Format: int64 */
             id: number;
+            origin?: null | components["schemas"]["Origin"];
             /** @description Remote path. */
             path: string;
+            /**
+             * Format: int32
+             * @description Others known to have the very same file.
+             */
+            sources: number;
             state: components["schemas"]["DownloadState"];
             username: string;
         };
@@ -648,6 +694,11 @@ export interface components {
         NewDownloads: {
             /** @description Remote paths exactly as the user listed them. */
             files: string[];
+            /**
+             * @description The files' sizes, in the same order. Not needed for files in search
+             *     results; helps finding other sources.
+             */
+            sizes?: number[];
             username: string;
         };
         NewMessage: {
@@ -661,6 +712,12 @@ export interface components {
         NewWish: {
             lossless?: boolean;
             query: string;
+        };
+        /** @description Where a download was wanted from at first. */
+        Origin: {
+            /** @description Remote path. */
+            path: string;
+            username: string;
         };
         /** @enum {string} */
         PortFailure: "no_router" | "refused" | "taken" | "other";
@@ -749,6 +806,11 @@ export interface components {
             share_directories: string[];
             /** @description Whether anything is shared. */
             sharing_active: boolean;
+            /**
+             * @description Whether downloads are moved to someone else who has the very same
+             *     file if their source keeps us waiting.
+             */
+            switch_sources: boolean;
         };
         /**
          * @description A change to the settings; fields left out stay as they are. Paths must
@@ -758,6 +820,7 @@ export interface components {
             download_directory?: string | null;
             port_mapping?: boolean | null;
             share_directories?: string[] | null;
+            switch_sources?: boolean | null;
         };
         /** @description What we share, and whether the shared folders are being scanned. */
         ShareStatus: {
@@ -790,6 +853,20 @@ export interface components {
             folders: components["schemas"]["Folder"][];
             username: string;
         };
+        /** @description Someone else who has the file of a download. */
+        Source: {
+            /** @description Remote path. */
+            path: string;
+            /** Format: int32 */
+            queue_length: number;
+            /** @description This and the rest as of when they turned up in a search. */
+            slot_free: boolean;
+            /** @description Whether we gave up on them before. */
+            tried: boolean;
+            /** Format: int32 */
+            upload_speed: number;
+            username: string;
+        };
         /** @description The daemon and its connection to the Soulseek network. */
         Status: {
             connection: components["schemas"]["Connection"];
@@ -813,6 +890,12 @@ export interface components {
             username: string;
             /** @description Version of karmad. */
             version: string;
+        };
+        /** @description Get downloads from someone else. */
+        SwitchDownloads: {
+            ids: number[];
+            /** @description Who; if left out, whoever is the most promising. */
+            username?: string | null;
         };
         /** @description A file someone downloads from us. */
         Upload: {
@@ -1177,6 +1260,29 @@ export interface operations {
             };
         };
     };
+    switch_downloads: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SwitchDownloads"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Download"][];
+                };
+            };
+        };
+    };
     remove_download: {
         parameters: {
             query?: never;
@@ -1233,6 +1339,35 @@ export interface operations {
             };
             /** @description not failed or cancelled */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    download_sources: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Source"][];
+                };
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
