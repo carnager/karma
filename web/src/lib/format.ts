@@ -25,6 +25,28 @@ export function duration(seconds: number | null | undefined): string {
   return `${h ? `${h}:` : ""}${mm}:${String(s).padStart(2, "0")}`;
 }
 
+/** Seconds left, roughly: "12 s", "3 min", "1 h 20 min". */
+export function eta(seconds: number): string {
+  if (seconds < 60) return `${Math.max(1, Math.round(seconds))} s`;
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `${minutes} min`;
+  return `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+}
+
+/** How long ago a unix time was: "just now", "5 min ago". */
+export function ago(unixSeconds: number, now: number): string {
+  const s = Math.max(0, now / 1000 - unixSeconds);
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  const days = Math.floor(s / 86400);
+  return days === 1 ? "yesterday" : `${days} days ago`;
+}
+
+export function plural(n: number, one: string, many = `${one}s`): string {
+  return `${n.toLocaleString()} ${n === 1 ? one : many}`;
+}
+
 /** The last part of a backslash-separated remote path. */
 export function basename(path: string): string {
   const i = path.lastIndexOf("\\");

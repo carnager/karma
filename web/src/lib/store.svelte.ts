@@ -2,7 +2,7 @@
 // WebSocket of events.
 
 import { SvelteMap } from "svelte/reactivity";
-import { ApiError, configure, eventsUrl, loadToken, request, saveToken } from "./api";
+import { ApiError, configure, eventsUrl, loadToken, request, requestImage, saveToken } from "./api";
 import type {
   DirListing,
   Download,
@@ -29,6 +29,19 @@ interface Rate {
   perSecond: number;
 }
 
+/** Total transfer speeds at one moment. */
+export interface Sample {
+  /** `Date.now()` */
+  at: number;
+  down: number;
+  up: number;
+}
+
+/** How far back the speed history goes. */
+export const HISTORY_MS = 120_000;
+/** Progress comes every half second; without any for this long it's stalled. */
+const STALLED_MS = 5_000;
+
 class Karma {
   token = $state<string | null>(loadToken());
   status = $state<Status | null>(null);
@@ -45,7 +58,13 @@ class Karma {
   /** Results of searches that have been opened. */
   results = new SvelteMap<number, SearchResult[]>();
   /** A short message shown at the bottom of the screen. */
-  notice = $state<{ text: string; error: boolean } | null>(null);
+  notice = $state<{ text: string; error: boolean; href?: string } | null>(null);
+  /** Current time, ticking every second. */
+  now = $state(Date.now());
+  /** Total speeds over the last two minutes, oldest first. */
+  history = $state.raw<Sample[]>([]);
+  downRate = $derived(sum(this.rates.values()));
+  upRate = $derived(sum(this.uploadRates.values()));
 
   #ws: WebSocket | null = null;
   #retry: ReturnType<typeof setTimeout> | null = null;
@@ -53,6 +72,7 @@ class Karma {
   #rates = new Map<number, Rate>();
   #uploadRates = new Map<number, Rate>();
   #started = false;
+  #sampler: ReturnType<typeof setInterval> | null = null;
 
   constructor() {
     configure(this.token, () => this.logout());
@@ -71,6 +91,8 @@ class Karma {
     saveToken(null);
     configure(null, () => {});
     this.#closeSocket();
+    if (this.#sampler) clearInterval(this.#sampler);
+    this.#sampler = null;
     this.#started = false;
   }
 
@@ -79,7 +101,16 @@ class Karma {
     if (!this.token || this.#started) return;
     this.#started = true;
     this.#openSocket();
+    this.#sampler ??= setInterval(() => this.#sample(), 1000);
     await this.refresh();
+  }
+
+  #sample(): void {
+    this.now = Date.now();
+    dropStalled(this.#rates, this.rates);
+    dropStalled(this.#uploadRates, this.uploadRates);
+    const kept = this.history.filter((s) => s.at >= this.now - HISTORY_MS);
+    this.history = [...kept, { at: this.now, down: this.downRate, up: this.upRate }];
   }
 
   async refresh(): Promise<void> {
@@ -205,8 +236,8 @@ class Karma {
 
   // --- actions ---
 
-  notify(text: string, error = false): void {
-    this.notice = { text, error };
+  notify(text: string, error = false, href?: string): void {
+    this.notice = { text, error, href };
     if (this.#noticeTimer) clearTimeout(this.#noticeTimer);
     this.#noticeTimer = setTimeout(() => (this.notice = null), error ? 6000 : 3000);
   }
@@ -267,6 +298,8 @@ class Karma {
       for (const d of added) this.downloads.set(d.id, d);
       this.notify(
         added.length === 1 ? "Added 1 file to transfers" : `Added ${added.length} files to transfers`,
+        false,
+        "#/transfers",
       );
     } catch (e) {
       this.fail(e);
@@ -344,12 +377,38 @@ class Karma {
     return request<UserInfo>("GET", `/users/${encodeURIComponent(username)}/info`);
   }
 
-  /** `username\npath` of every listed download, for quick lookups. */
-  #queued = $derived(new Set([...this.downloads.values()].map((d) => `${d.username}\n${d.path}`)));
+  userPicture(username: string): Promise<Blob> {
+    return requestImage(`/users/${encodeURIComponent(username)}/picture`);
+  }
+
+  /** Every listed download by `username\npath`, for quick lookups. */
+  #byFile = $derived(new Map([...this.downloads.values()].map((d) => [`${d.username}\n${d.path}`, d])));
+
+  /** The download of a remote file, if it's in the list. */
+  downloadOf(username: string, path: string): Download | undefined {
+    return this.#byFile.get(`${username}\n${path}`);
+  }
 
   /** Whether a remote file is already in the download list. */
   isQueued(username: string, path: string): boolean {
-    return this.#queued.has(`${username}\n${path}`);
+    return this.#byFile.has(`${username}\n${path}`);
+  }
+}
+
+function sum(values: Iterable<number>): number {
+  let total = 0;
+  for (const v of values) total += v;
+  return total;
+}
+
+/** A transfer without progress keeps its last speed; make that zero. */
+function dropStalled(raw: Map<number, Rate>, shown: SvelteMap<number, number>): void {
+  const now = performance.now();
+  for (const [id, rate] of raw) {
+    if (now - rate.at > STALLED_MS && shown.get(id)) {
+      rate.perSecond = 0;
+      shown.set(id, 0);
+    }
   }
 }
 

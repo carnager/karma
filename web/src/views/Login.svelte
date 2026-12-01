@@ -29,10 +29,10 @@
 </script>
 
 <main class="flex min-h-screen items-center justify-center px-4">
-  <form class="card w-full max-w-sm p-6" onsubmit={submit}>
+  <form class="card w-full max-w-sm p-7 shadow-sm" onsubmit={submit}>
     <div class="mb-5 flex items-center gap-2.5">
-      <img src="/favicon.svg" alt="" class="size-8" />
-      <h1 class="text-lg font-semibold tracking-tight">Karma</h1>
+      <img src="/favicon.svg" alt="" class="size-9" />
+      <h1 class="text-[20px] font-semibold tracking-tight">Karma</h1>
     </div>
     <p class="mb-4 text-[13px] leading-relaxed text-muted">
       Open the link from <code class="rounded bg-surface-2 px-1 py-0.5 font-mono text-[12px] text-fg"

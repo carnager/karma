@@ -1,8 +1,10 @@
 <script lang="ts">
   import FolderPicker from "../components/FolderPicker.svelte";
-  import Icon from "../components/Icon.svelte";
-  import { bytes } from "../lib/format";
+  import Icon, { type IconName } from "../components/Icon.svelte";
+  import { connectionView } from "../lib/connection";
+  import { ago, bytes } from "../lib/format";
   import { karma } from "../lib/store.svelte";
+  import { theme, type Theme } from "../lib/theme.svelte";
   import type { SettingsUpdate } from "../lib/types";
 
   let picking = $state<"download" | "share" | null>(null);
@@ -10,6 +12,13 @@
   let error = $state<string | null>(null);
 
   const settings = $derived(karma.settings);
+  const connection = $derived(connectionView(karma.status, karma.socket));
+
+  const themes: [Theme, string, IconName][] = [
+    ["system", "System", "monitor"],
+    ["light", "Light", "sun"],
+    ["dark", "Dark", "moon"],
+  ];
 
   async function save(update: SettingsUpdate, done: string) {
     saving = true;
@@ -49,8 +58,8 @@
   }
 </script>
 
-<div class="mx-auto max-w-3xl px-4 py-6">
-  <h1 class="text-[17px] font-semibold tracking-tight">Settings</h1>
+<div class="mx-auto max-w-3xl px-4 py-5 lg:px-8 lg:py-6">
+  <h1 class="text-[22px] font-semibold tracking-tight">Settings</h1>
   <p class="mt-1 text-[13px] text-muted">
     Changes apply at once and are saved to karmad's config file. Folders are on the machine karmad runs on.
   </p>
@@ -59,10 +68,52 @@
     <div class="card mt-4 border-err/30 bg-err-soft px-4 py-3 text-[13px] text-err" role="alert">{error}</div>
   {/if}
 
+  <section class="card mt-5 flex flex-wrap items-center gap-3 p-4">
+    <div class="min-w-48 flex-1">
+      <h2 class="font-medium">Appearance</h2>
+      <p class="mt-0.5 text-[13px] text-muted">Only for this browser.</p>
+    </div>
+    <div class="segmented" role="radiogroup" aria-label="Theme">
+      {#each themes as [value, label, icon] (value)}
+        <button role="radio" aria-checked={theme.current === value} onclick={() => theme.set(value)}>
+          <Icon name={icon} size={14} />{label}
+        </button>
+      {/each}
+    </div>
+  </section>
+
+  {#if karma.status}
+    {@const status = karma.status}
+    <section class="card mt-4 p-4">
+      <div class="flex items-center gap-3">
+        <div class="min-w-0 flex-1">
+          <h2 class="font-medium">Connection</h2>
+          <p class="mt-0.5 flex items-center gap-2 text-[13px] text-muted">
+            <span class="size-2 shrink-0 rounded-full {connection.dot}"></span>{connection.text}
+          </p>
+        </div>
+        {#if connection.canReconnect}
+          <button class="btn-outline" onclick={() => karma.reconnect()}>
+            <Icon name="plug" size={14} />{connection.action}
+          </button>
+        {/if}
+      </div>
+      {#if connection.detail}<p class="mt-2 text-[13px] text-err">{connection.detail}</p>{/if}
+      <dl class="mt-3 grid grid-cols-2 gap-x-4 gap-y-3 text-[13px] sm:grid-cols-4">
+        {#each [["Account", status.username], ["Server", status.server], ["Listening on", status.listen_port ? `port ${status.listen_port}` : "–"], ["karmad", status.version]] as [name, value] (name)}
+          <div class="min-w-0">
+            <dt class="text-[12px] text-muted">{name}</dt>
+            <dd class="num truncate" title={value}>{value}</dd>
+          </div>
+        {/each}
+      </dl>
+    </section>
+  {/if}
+
   {#if !settings}
     <p class="mt-6 text-[13px] text-muted">Loading…</p>
   {:else}
-    <section class="card mt-5 p-4">
+    <section class="card mt-4 p-4">
       <h2 class="font-medium">Downloads</h2>
       <p class="mt-0.5 text-[13px] text-muted">
         Each download goes into a subfolder named after the folder it came from. Downloads already in the queue
@@ -99,6 +150,7 @@
             <span class="num">
               Sharing <strong class="font-medium">{s.files.toLocaleString()}</strong> files in
               {s.folders.toLocaleString()} folders · {bytes(s.size)}
+              {#if s.scanned_at}<span class="text-muted">· scanned {ago(s.scanned_at, karma.now)}</span>{/if}
             </span>
           {/if}
           <button class="btn-ghost ml-auto h-7 px-2" disabled={s.scanning} onclick={() => karma.rescanShares()}>
@@ -123,6 +175,17 @@
       {/if}
     </section>
   {/if}
+
+  <section class="card mt-4 flex flex-wrap items-center gap-3 p-4">
+    <div class="min-w-48 flex-1">
+      <h2 class="font-medium">This browser</h2>
+      <p class="mt-0.5 text-[13px] text-muted">
+        Forgets the API token here. karmad keeps running, and
+        <code class="font-mono text-[12px]">karmad token --url</code> logs you back in.
+      </p>
+    </div>
+    <button class="btn-outline" onclick={() => karma.logout()}><Icon name="logout" size={14} />Log out</button>
+  </section>
 </div>
 
 {#if picking === "download" && settings}

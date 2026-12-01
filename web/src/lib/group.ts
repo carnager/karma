@@ -1,7 +1,7 @@
 // Soulseek is organised by folders (usually albums), so the UI is too.
 
-import { basename, dirname, folderName, isActive, quality, type Quality } from "./format";
-import type { Download, File, SearchResult } from "./types";
+import { basename, dirname, folderName, isActive, isAudio, quality, type Quality } from "./format";
+import type { Download, File, Folder, SearchResult } from "./types";
 
 export interface ResultFolder {
   key: string;
@@ -74,6 +74,82 @@ export function sortFolders(folders: ResultFolder[], sort: Sort): ResultFolder[]
     name: (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }),
   };
   return [...folders].sort(by[sort]);
+}
+
+/** The same files offered by one or more users. */
+export interface Release {
+  key: string;
+  /** Best source first. */
+  sources: ResultFolder[];
+}
+
+/**
+ * What makes two folders copies of each other: audio files of the exact same
+ * sizes. Tags and encodings change sizes, so different rips don't match. One
+ * file's size alone isn't telling enough; its name has to agree too.
+ */
+function fingerprint(folder: ResultFolder): string {
+  const audio = folder.files.filter((f) => isAudio(f.path));
+  if (audio.length === 0) return folder.key;
+  const sizes = audio.map((f) => f.size).sort((a, b) => a - b);
+  if (audio.length > 1) return sizes.join(",");
+  return `${sizes[0]} ${basename(audio[0]!.path).toLowerCase()}`;
+}
+
+/** Merges identical copies, keeping the order; the first one is the best source. */
+export function releases(sorted: ResultFolder[], merge: boolean): Release[] {
+  if (!merge) return sorted.map((f) => ({ key: f.key, sources: [f] }));
+  const found = new Map<string, Release>();
+  for (const folder of sorted) {
+    const key = fingerprint(folder);
+    const release = found.get(key);
+    if (release) release.sources.push(folder);
+    else found.set(key, { key, sources: [folder] });
+  }
+  return [...found.values()];
+}
+
+/** A folder in a user's share tree. */
+export interface TreeNode {
+  path: string;
+  /** Last part of the path; several parts where a folder holds only one other. */
+  name: string;
+  children: TreeNode[];
+  folder: Folder | null;
+  /** Files here and below. */
+  files: number;
+}
+
+/** Turns a flat listing of folders into a tree. */
+export function shareTree(folders: Folder[]): TreeNode[] {
+  const root: TreeNode = { path: "", name: "", children: [], folder: null, files: 0 };
+  const nodes = new Map<string, TreeNode>([["", root]]);
+  const node = (path: string): TreeNode => {
+    const known = nodes.get(path);
+    if (known) return known;
+    const created: TreeNode = { path, name: basename(path) || path, children: [], folder: null, files: 0 };
+    nodes.set(path, created);
+    node(dirname(path)).children.push(created);
+    return created;
+  };
+  for (const folder of folders) node(folder.path).folder = folder;
+
+  const finish = (n: TreeNode): TreeNode => {
+    n.children = n.children
+      .map(finish)
+      .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    n.files = (n.folder?.files.length ?? 0) + n.children.reduce((sum, c) => sum + c.files, 0);
+    const only = n.children[0];
+    if (n !== root && !n.folder && n.children.length === 1 && only) {
+      // Share roots like "@@abcde" mean nothing to people.
+      return { ...only, name: n.name.startsWith("@@") ? only.name : `${n.name} / ${only.name}` };
+    }
+    return n;
+  };
+  const tree = finish(root);
+  // Files shared without any folder around them.
+  const loose = root.folder ? [{ ...root, name: "\\", children: [] }] : [];
+  return [...loose, ...tree.children];
 }
 
 export interface TransferGroup {

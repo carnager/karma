@@ -1,50 +1,43 @@
 @import "tailwindcss";
 
-/* Semantic colors as variables, so light and dark are one switch. */
+/* Semantic colors, light and dark. `data-theme` (see lib/theme) overrides the
+   system's choice by fixing the color scheme. */
 :root {
-  --bg: #f7f6f4;
-  --surface: #ffffff;
-  --surface-2: #f1efec;
-  --border: #e5e2de;
-  --text: #1d1b19;
-  --muted: #77716b;
-  --accent: #d9480f;
-  --accent-hover: #c2410c;
-  --accent-soft: #fdeee6;
-  --accent-fg: #ffffff;
-  --ok: #2b8a3e;
-  --ok-soft: #e8f5ea;
-  --warn: #b35c00;
-  --warn-soft: #fdf1e2;
-  --err: #c92a2a;
-  --err-soft: #fbe9e9;
+  color-scheme: light dark;
+  --bg: light-dark(#f7f5f2, #131211);
+  --side: light-dark(#f0ede8, #0e0d0c);
+  --surface: light-dark(#ffffff, #1a1917);
+  --surface-2: light-dark(#f2efeb, #252320);
+  --border: light-dark(#e4dfd9, #2f2c29);
+  --text: light-dark(#1d1b19, #efece9);
+  --muted: light-dark(#6f6861, #9c958e);
+  --accent: light-dark(#d9480f, #ff7a33);
+  --accent-hover: light-dark(#c2410c, #ff8f52);
+  --accent-soft: light-dark(#fdeadf, #33200f);
+  --accent-fg: light-dark(#ffffff, #160b04);
+  --ok: light-dark(#2b8a3e, #51cf66);
+  --ok-soft: light-dark(#e6f4e8, #14291a);
+  --warn: light-dark(#b35c00, #ffa94d);
+  --warn-soft: light-dark(#fdf1e2, #2e2010);
+  --err: light-dark(#c92a2a, #ff6b6b);
+  --err-soft: light-dark(#fbe9e9, #321616);
+  --hires: light-dark(#6741d9, #b197fc);
+  --hires-soft: light-dark(#efeafc, #241d3a);
+  --down: light-dark(#d9480f, #f0682a);
+  --up: light-dark(#1c7ed6, #3d8fe0);
+}
+
+:root[data-theme="light"] {
   color-scheme: light;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #111113;
-    --surface: #18181b;
-    --surface-2: #212125;
-    --border: #2c2c31;
-    --text: #ececef;
-    --muted: #8e8e98;
-    --accent: #ff7a33;
-    --accent-hover: #ff8f52;
-    --accent-soft: #33200f;
-    --accent-fg: #160b04;
-    --ok: #51cf66;
-    --ok-soft: #14291a;
-    --warn: #ffa94d;
-    --warn-soft: #2e2010;
-    --err: #ff6b6b;
-    --err-soft: #321616;
-    color-scheme: dark;
-  }
+:root[data-theme="dark"] {
+  color-scheme: dark;
 }
 
 @theme inline {
   --color-bg: var(--bg);
+  --color-side: var(--side);
   --color-surface: var(--surface);
   --color-surface-2: var(--surface-2);
   --color-line: var(--border);
@@ -60,6 +53,10 @@
   --color-warn-soft: var(--warn-soft);
   --color-err: var(--err);
   --color-err-soft: var(--err-soft);
+  --color-hires: var(--hires);
+  --color-hires-soft: var(--hires-soft);
+  --color-down: var(--down);
+  --color-up: var(--up);
   --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --font-mono: ui-monospace, "JetBrains Mono", "SF Mono", Menlo, monospace;
 }
@@ -90,12 +87,12 @@ body {
 }
 
 @utility btn {
-  @apply inline-flex items-center justify-center gap-1.5 rounded-md px-3 h-8 text-[13px] font-medium
+  @apply inline-flex items-center justify-center gap-1.5 rounded-lg px-3 h-8 text-[13px] font-medium
     transition-colors disabled:opacity-50 disabled:pointer-events-none select-none whitespace-nowrap;
 }
 
 @utility btn-primary {
-  @apply btn bg-accent text-accent-fg hover:bg-accent-hover;
+  @apply btn bg-accent text-accent-fg hover:bg-accent-hover active:translate-y-px;
 }
 
 @utility btn-ghost {
@@ -103,7 +100,7 @@ body {
 }
 
 @utility btn-outline {
-  @apply btn border border-line bg-surface hover:bg-surface-2;
+  @apply btn border border-line bg-surface hover:bg-surface-2 hover:border-muted/40;
 }
 
 @utility icon-btn {
@@ -112,12 +109,12 @@ body {
 }
 
 @utility input {
-  @apply h-8 w-full rounded-md border border-line bg-surface px-2.5 text-[13px] text-fg placeholder:text-muted
+  @apply h-8 w-full rounded-lg border border-line bg-surface px-2.5 text-[13px] text-fg placeholder:text-muted
     outline-none focus:border-accent focus:ring-2 focus:ring-accent/20 focus-visible:outline-none;
 }
 
 @utility card {
-  @apply rounded-lg border border-line bg-surface;
+  @apply rounded-xl border border-line bg-surface;
 }
 
 @utility badge {
@@ -133,4 +130,29 @@ body {
 @utility truncate-start {
   @apply overflow-hidden text-ellipsis whitespace-nowrap text-left;
   direction: rtl;
+}
+
+/* One choice out of a few: buttons with `aria-checked` in a `segmented` box. */
+@utility segmented {
+  @apply flex h-8 rounded-lg border border-line bg-surface p-0.5 text-[13px];
+
+  & > button {
+    @apply flex items-center gap-1.5 rounded-md px-2.5 text-muted hover:text-fg transition-colors;
+  }
+  & > button[aria-checked="true"] {
+    @apply bg-surface-2 font-medium text-fg;
+  }
+}
+
+@utility kbd {
+  @apply rounded border border-line bg-surface px-1.5 font-mono text-[11px] text-muted;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
 }

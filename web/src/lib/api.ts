@@ -76,6 +76,15 @@ export async function request<T>(method: string, path: string, body?: unknown): 
   return (text ? JSON.parse(text) : undefined) as T;
 }
 
+/** Fetches an image; the token goes in a header, so `<img src>` can't. */
+export async function requestImage(path: string): Promise<Blob> {
+  const response = await fetch(`/api/v1${path}`, {
+    headers: token ? { authorization: `Bearer ${token}` } : {},
+  });
+  if (!response.ok) throw new ApiError(response.status, response.statusText);
+  return response.blob();
+}
+
 export function eventsUrl(): string {
   const scheme = location.protocol === "https:" ? "wss" : "ws";
   return `${scheme}://${location.host}/api/v1/events?token=${encodeURIComponent(token ?? "")}`;

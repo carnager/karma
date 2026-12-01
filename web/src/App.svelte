@@ -1,6 +1,6 @@
 <script lang="ts">
-  import Header from "./components/Header.svelte";
   import Notice from "./components/Notice.svelte";
+  import Shell from "./components/Shell.svelte";
   import { karma } from "./lib/store.svelte";
   import Browse from "./views/Browse.svelte";
   import Login from "./views/Login.svelte";
@@ -36,8 +36,7 @@
 {#if !karma.token}
   <Login />
 {:else}
-  <Header view={route.view} />
-  <main>
+  <Shell view={route.view} {searchId}>
     {#if route.view === "transfers"}
       <Transfers tab={route.arg === "uploads" ? "uploads" : "downloads"} />
     {:else if route.view === "settings"}
@@ -47,6 +46,6 @@
     {:else}
       <Search {searchId} />
     {/if}
-  </main>
+  </Shell>
 {/if}
 <Notice />
