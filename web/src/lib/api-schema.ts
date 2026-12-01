@@ -24,6 +24,62 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/conversations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The users we have private messages with, latest first. */
+        get: operations["list_conversations"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/conversations/{username}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The latest messages with a user, oldest first, up to 200. */
+        get: operations["list_messages"];
+        put?: never;
+        /**
+         * Send a private message. The server delivers it later if the user is
+         *     offline; there's no confirmation either way.
+         */
+        post: operations["send_message"];
+        /** Forget all messages with a user. */
+        delete: operations["remove_conversation"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/conversations/{username}/read": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Mark a user's messages as read. */
+        post: operations["mark_read"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/directories": {
         parameters: {
             query?: never;
@@ -326,6 +382,62 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/wishes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The wishlist, oldest first. */
+        get: operations["list_wishes"];
+        put?: never;
+        /**
+         * Add a wish. It's searched for now if connected, and then in turn with
+         *     the others, at the pace the server sets.
+         */
+        post: operations["add_wish"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/wishes/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A wish and everything found for it. */
+        get: operations["wish_results"];
+        put?: never;
+        post?: never;
+        /** Forget a wish and its results. */
+        delete: operations["remove_wish"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/wishes/{id}/seen": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Mark a wish's results as looked at. */
+        post: operations["wish_seen"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -350,6 +462,16 @@ export interface components {
         } | {
             /** @enum {string} */
             state: "logged_in_elsewhere";
+        };
+        /** @description A user we have messages with. */
+        Conversation: {
+            last: components["schemas"]["Message"];
+            /**
+             * Format: int32
+             * @description Messages from them we haven't read.
+             */
+            unread: number;
+            username: string;
         };
         /**
          * @description The subfolders of a folder on the daemon's machine, for picking
@@ -450,6 +572,25 @@ export interface components {
             search_id: number;
             /** @enum {string} */
             type: "search_result";
+        } | (components["schemas"]["Message"] & {
+            /** @enum {string} */
+            type: "message";
+        }) | {
+            /** @enum {string} */
+            type: "conversation_read";
+            username: string;
+        } | {
+            /** @enum {string} */
+            type: "conversation_removed";
+            username: string;
+        } | (components["schemas"]["Wish"] & {
+            /** @enum {string} */
+            type: "wish";
+        }) | {
+            /** Format: int64 */
+            id: number;
+            /** @enum {string} */
+            type: "wish_removed";
         } | {
             /** Format: int64 */
             missed: number;
@@ -487,14 +628,38 @@ export interface components {
             /** @description Remote folder path, backslash-separated. */
             path: string;
         };
+        /** @description A private message. */
+        Message: {
+            /**
+             * Format: int64
+             * @description Unix time in seconds.
+             */
+            at: number;
+            /** Format: int64 */
+            id: number;
+            /** @description Whether we sent it. */
+            outgoing: boolean;
+            read: boolean;
+            text: string;
+            /** @description Who the conversation is with. */
+            username: string;
+        };
         /** @description Queue files from one user. */
         NewDownloads: {
             /** @description Remote paths exactly as the user listed them. */
             files: string[];
             username: string;
         };
+        NewMessage: {
+            /** @description A single line; line breaks become spaces. */
+            text: string;
+        };
         /** @description Start a search. */
         NewSearch: {
+            query: string;
+        };
+        NewWish: {
+            lossless?: boolean;
             query: string;
         };
         /** @enum {string} */
@@ -702,6 +867,47 @@ export interface components {
             upload_slots: number;
             username: string;
         };
+        /** @description A search repeated in the background. */
+        Wish: {
+            /**
+             * Format: int64
+             * @description Unix time in seconds.
+             */
+            created_at: number;
+            /**
+             * Format: int32
+             * @description Users who have something we haven't looked at.
+             */
+            fresh: number;
+            /** Format: int64 */
+            id: number;
+            /** @description Only lossless files count. */
+            lossless: boolean;
+            query: string;
+            /** Format: int64 */
+            searched_at?: number | null;
+            /**
+             * Format: int32
+             * @description Users who have something.
+             */
+            users: number;
+        };
+        /** @description What one user has for a wish. */
+        WishResult: {
+            /**
+             * Format: int64
+             * @description When something new was last found, Unix time in seconds.
+             */
+            found_at: number;
+            fresh: boolean;
+            /** @description All files found so far, with the user's latest slot and speed. */
+            result: components["schemas"]["SearchResult"];
+        };
+        WishResults: {
+            /** @description Newest first. */
+            results: components["schemas"]["WishResult"][];
+            wish: components["schemas"]["Wish"];
+        };
     };
     responses: never;
     parameters: never;
@@ -721,6 +927,136 @@ export interface operations {
         requestBody?: never;
         responses: {
             202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    list_conversations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Conversation"][];
+                };
+            };
+        };
+    };
+    list_messages: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                username: string;
+                /** @description Only messages older than the one with this id. */
+                before: number | null;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Message"][];
+                };
+            };
+        };
+    };
+    send_message: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                username: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewMessage"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Message"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description not connected */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    remove_conversation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                username: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    mark_read: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                username: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -1346,6 +1682,140 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiError"];
                 };
+            };
+        };
+    };
+    list_wishes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Wish"][];
+                };
+            };
+        };
+    };
+    add_wish: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewWish"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Wish"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description on the list already */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    wish_results: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WishResults"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    remove_wish: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    wish_seen: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

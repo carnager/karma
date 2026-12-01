@@ -1,0 +1,126 @@
+//! Private messages.
+
+use karma_api as api;
+use karma_proto::server::ServerRequest;
+use karma_store::StoredMessage;
+use tracing::{debug, warn};
+
+use super::{Daemon, DaemonError, lock};
+
+/// Longest message we send, in bytes.
+const MAX_SENT: usize = 4096;
+
+/// Longest message we keep, in characters.
+const MAX_KEPT: usize = 16 * 1024;
+
+/// Messages per page.
+const PAGE: u32 = 200;
+
+/// How some clients ask which client we are. Nothing for people to read.
+const VERSION_QUERY: &str = "\u{1}VERSION\u{1}";
+
+fn message(m: StoredMessage) -> api::Message {
+    api::Message {
+        id: m.id,
+        username: m.username,
+        outgoing: m.outgoing,
+        text: m.text,
+        at: u64::try_from(m.at).unwrap_or(0),
+        read: m.read,
+    }
+}
+
+impl Daemon {
+    pub fn conversations(&self) -> Result<Vec<api::Conversation>, DaemonError> {
+        let stored = lock(&self.store).conversations()?;
+        Ok(stored
+            .into_iter()
+            .map(|c| api::Conversation {
+                username: c.last.username.clone(),
+                last: message(c.last),
+                unread: c.unread,
+            })
+            .collect())
+    }
+
+    pub fn messages(
+        &self,
+        username: &str,
+        before: Option<i64>,
+    ) -> Result<Vec<api::Message>, DaemonError> {
+        let stored = lock(&self.store).messages(username, before, PAGE)?;
+        Ok(stored.into_iter().map(message).collect())
+    }
+
+    /// Sends a message. The server keeps it for users who are offline.
+    pub fn send_message(&self, username: &str, text: &str) -> Result<api::Message, DaemonError> {
+        let bad = |reason: &str| Err(DaemonError::BadRequest(reason.to_owned()));
+        // Messages are single lines.
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = text.replace(char::is_control, "");
+        if username.trim().is_empty() {
+            return bad("the username is empty");
+        }
+        if username == self.config.session.username {
+            return bad("that's you");
+        }
+        if text.is_empty() {
+            return bad("the message is empty");
+        }
+        if text.len() > MAX_SENT {
+            return bad("the message is too long");
+        }
+        let request = ServerRequest::MessageUser {
+            username: username.to_owned(),
+            message: text.clone(),
+        };
+        self.client()?
+            .session()
+            .send(request)
+            .map_err(|_| DaemonError::NotConnected)?;
+        let sent = message(lock(&self.store).sent_message(username, &text)?);
+        self.publish(api::Event::Message(sent.clone()));
+        Ok(sent)
+    }
+
+    pub fn mark_read(&self, username: &str) -> Result<(), DaemonError> {
+        if lock(&self.store).mark_read(username)? {
+            self.publish(api::Event::ConversationRead {
+                username: username.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn remove_conversation(&self, username: &str) -> Result<(), DaemonError> {
+        if !lock(&self.store).remove_conversation(username)? {
+            return Err(DaemonError::NotFound("conversation"));
+        }
+        self.publish(api::Event::ConversationRemoved {
+            username: username.to_owned(),
+        });
+        Ok(())
+    }
+
+    /// The server delivers a message, and repeats it until we acknowledge it.
+    pub(super) fn on_message(&self, id: u32, at: u32, username: &str, text: &str) {
+        if text == VERSION_QUERY {
+            debug!(username, "ignoring a version query");
+        } else {
+            let text: String = text.chars().take(MAX_KEPT).collect();
+            let saved = lock(&self.store).receive_message(username, id, at, &text);
+            match saved {
+                Ok(Some(saved)) => self.publish(api::Event::Message(message(saved))),
+                Ok(None) => debug!(username, "the server repeated a message"),
+                Err(error) => {
+                    // Not acknowledged, so the server delivers it again.
+                    warn!(%error, "could not save a message");
+                    return;
+                }
+            }
+        }
+        if let Ok(client) = self.client() {
+            let _ = client.session().send(ServerRequest::MessageAcked { id });
+        }
+    }
+}

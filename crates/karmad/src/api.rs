@@ -10,9 +10,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use karma_api::{
-    ApiError, Connection, DirListing, Download, DownloadState, Event, File, Folder, NewDownloads,
-    NewSearch, PortFailure, PortMapping, PortMethod, Removed, Search, SearchResult, SearchResults,
-    Settings, SettingsUpdate, ShareStatus, Shares, Status, Upload, UploadState, UserInfo,
+    ApiError, Connection, Conversation, DirListing, Download, DownloadState, Event, File, Folder,
+    Message as PrivateMessage, NewDownloads, NewMessage, NewSearch, NewWish, PortFailure,
+    PortMapping, PortMethod, Removed, Search, SearchResult, SearchResults, Settings,
+    SettingsUpdate, ShareStatus, Shares, Status, Upload, UploadState, UserInfo, Wish, WishResult,
+    WishResults,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -57,6 +59,17 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
         .route("/directories", get(list_directories))
         .route("/shares", get(share_status))
         .route("/shares/rescan", post(rescan_shares))
+        .route("/conversations", get(list_conversations))
+        .route(
+            "/conversations/{username}",
+            get(list_messages)
+                .post(send_message)
+                .delete(remove_conversation),
+        )
+        .route("/conversations/{username}/read", post(mark_read))
+        .route("/wishes", get(list_wishes).post(add_wish))
+        .route("/wishes/{id}", get(wish_results).delete(remove_wish))
+        .route("/wishes/{id}/seen", post(wish_seen))
         .route("/events", get(events))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
     let api = Router::new()
@@ -98,6 +111,16 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
         list_directories,
         share_status,
         rescan_shares,
+        list_conversations,
+        list_messages,
+        send_message,
+        mark_read,
+        remove_conversation,
+        list_wishes,
+        add_wish,
+        wish_results,
+        wish_seen,
+        remove_wish,
         events
     ),
     components(schemas(
@@ -125,6 +148,13 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
         PortMapping,
         PortMethod,
         PortFailure,
+        PrivateMessage,
+        Conversation,
+        NewMessage,
+        Wish,
+        NewWish,
+        WishResult,
+        WishResults,
         ApiError
     )),
     modifiers(&BearerAuth),
@@ -465,6 +495,156 @@ async fn user_shares(
     Path(username): Path<String>,
 ) -> Result<Json<Shares>, DaemonError> {
     state.daemon.shares(&username).await.map(Json)
+}
+
+/// The users we have private messages with, latest first.
+#[utoipa::path(get, path = "/api/v1/conversations", responses((status = 200, body = [Conversation])))]
+async fn list_conversations(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<Conversation>>, DaemonError> {
+    state.daemon.conversations().map(Json)
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+struct MessagesQuery {
+    /// Only messages older than the one with this id.
+    before: Option<i64>,
+}
+
+/// The latest messages with a user, oldest first, up to 200.
+#[utoipa::path(
+    get,
+    path = "/api/v1/conversations/{username}",
+    params(("username" = String, Path), MessagesQuery),
+    responses((status = 200, body = [PrivateMessage]))
+)]
+async fn list_messages(
+    State(state): State<AppState>,
+    Path(username): Path<String>,
+    Query(query): Query<MessagesQuery>,
+) -> Result<Json<Vec<PrivateMessage>>, DaemonError> {
+    state.daemon.messages(&username, query.before).map(Json)
+}
+
+/// Send a private message. The server delivers it later if the user is
+/// offline; there's no confirmation either way.
+#[utoipa::path(
+    post,
+    path = "/api/v1/conversations/{username}",
+    params(("username" = String, Path)),
+    request_body = NewMessage,
+    responses(
+        (status = 201, body = PrivateMessage),
+        (status = 400, body = ApiError),
+        (status = 503, description = "not connected", body = ApiError)
+    )
+)]
+async fn send_message(
+    State(state): State<AppState>,
+    Path(username): Path<String>,
+    Json(new): Json<NewMessage>,
+) -> Result<(StatusCode, Json<PrivateMessage>), DaemonError> {
+    let sent = state.daemon.send_message(&username, &new.text)?;
+    Ok((StatusCode::CREATED, Json(sent)))
+}
+
+/// Mark a user's messages as read.
+#[utoipa::path(
+    post,
+    path = "/api/v1/conversations/{username}/read",
+    params(("username" = String, Path)),
+    responses((status = 204))
+)]
+async fn mark_read(
+    State(state): State<AppState>,
+    Path(username): Path<String>,
+) -> Result<StatusCode, DaemonError> {
+    state.daemon.mark_read(&username)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Forget all messages with a user.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/conversations/{username}",
+    params(("username" = String, Path)),
+    responses((status = 204), (status = 404, body = ApiError))
+)]
+async fn remove_conversation(
+    State(state): State<AppState>,
+    Path(username): Path<String>,
+) -> Result<StatusCode, DaemonError> {
+    state.daemon.remove_conversation(&username)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The wishlist, oldest first.
+#[utoipa::path(get, path = "/api/v1/wishes", responses((status = 200, body = [Wish])))]
+async fn list_wishes(State(state): State<AppState>) -> Result<Json<Vec<Wish>>, DaemonError> {
+    state.daemon.wishes().map(Json)
+}
+
+/// Add a wish. It's searched for now if connected, and then in turn with
+/// the others, at the pace the server sets.
+#[utoipa::path(
+    post,
+    path = "/api/v1/wishes",
+    request_body = NewWish,
+    responses(
+        (status = 201, body = Wish),
+        (status = 400, body = ApiError),
+        (status = 409, description = "on the list already", body = ApiError)
+    )
+)]
+async fn add_wish(
+    State(state): State<AppState>,
+    Json(new): Json<NewWish>,
+) -> Result<(StatusCode, Json<Wish>), DaemonError> {
+    Ok((StatusCode::CREATED, Json(state.daemon.add_wish(&new)?)))
+}
+
+/// A wish and everything found for it.
+#[utoipa::path(
+    get,
+    path = "/api/v1/wishes/{id}",
+    params(("id" = i64, Path)),
+    responses((status = 200, body = WishResults), (status = 404, body = ApiError))
+)]
+async fn wish_results(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<WishResults>, DaemonError> {
+    state.daemon.wish_results(id).map(Json)
+}
+
+/// Mark a wish's results as looked at.
+#[utoipa::path(
+    post,
+    path = "/api/v1/wishes/{id}/seen",
+    params(("id" = i64, Path)),
+    responses((status = 204))
+)]
+async fn wish_seen(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, DaemonError> {
+    state.daemon.wish_seen(id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Forget a wish and its results.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/wishes/{id}",
+    params(("id" = i64, Path)),
+    responses((status = 204), (status = 404, body = ApiError))
+)]
+async fn remove_wish(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, DaemonError> {
+    state.daemon.remove_wish(id)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// The directories for downloads and shares.

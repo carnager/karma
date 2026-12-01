@@ -339,6 +339,75 @@ pub struct DirListing {
     pub directories: Vec<String>,
 }
 
+/// A private message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Message {
+    pub id: i64,
+    /// Who the conversation is with.
+    pub username: String,
+    /// Whether we sent it.
+    pub outgoing: bool,
+    pub text: String,
+    /// Unix time in seconds.
+    pub at: u64,
+    pub read: bool,
+}
+
+/// A user we have messages with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Conversation {
+    pub username: String,
+    pub last: Message,
+    /// Messages from them we haven't read.
+    pub unread: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct NewMessage {
+    /// A single line; line breaks become spaces.
+    pub text: String,
+}
+
+/// A search repeated in the background.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Wish {
+    pub id: i64,
+    pub query: String,
+    /// Only lossless files count.
+    pub lossless: bool,
+    /// Unix time in seconds.
+    pub created_at: u64,
+    pub searched_at: Option<u64>,
+    /// Users who have something.
+    pub users: u32,
+    /// Users who have something we haven't looked at.
+    pub fresh: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct NewWish {
+    pub query: String,
+    #[serde(default)]
+    pub lossless: bool,
+}
+
+/// What one user has for a wish.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct WishResult {
+    /// All files found so far, with the user's latest slot and speed.
+    pub result: SearchResult,
+    /// When something new was last found, Unix time in seconds.
+    pub found_at: u64,
+    pub fresh: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct WishResults {
+    pub wish: Wish,
+    /// Newest first.
+    pub results: Vec<WishResult>,
+}
+
 /// Something that happened, pushed over the WebSocket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -352,19 +421,40 @@ pub enum Event {
     /// A download was added or changed.
     Download(Download),
     /// A download was removed from the list.
-    DownloadRemoved { id: u64 },
+    DownloadRemoved {
+        id: u64,
+    },
     /// An upload was added or changed.
     Upload(Upload),
     /// An upload was removed from the list.
-    UploadRemoved { id: u64 },
+    UploadRemoved {
+        id: u64,
+    },
     /// A peer answered a search.
     SearchResult {
         search_id: u32,
         result: SearchResult,
     },
+    /// A private message came in or was sent.
+    Message(Message),
+    /// The messages of a user were read.
+    ConversationRead {
+        username: String,
+    },
+    /// The messages of a user were removed.
+    ConversationRemoved {
+        username: String,
+    },
+    /// A wish was added, searched for, found something, or was looked at.
+    Wish(Wish),
+    WishRemoved {
+        id: i64,
+    },
     /// This socket fell behind and `missed` events were dropped: reload the
     /// lists over HTTP.
-    Lagged { missed: u64 },
+    Lagged {
+        missed: u64,
+    },
 }
 
 /// Body of every error response.

@@ -96,7 +96,9 @@ is public.
 | `GET /directories?path=` | subfolders on the daemon's machine, for picking folders remotely |
 | `GET /shares`, `POST /shares/rescan` | what's shared, scan progress, rescan after adding files |
 | `GET /uploads`, `DELETE /uploads/{id}`, `DELETE /uploads` | files others download from us; cancel, clear finished |
-| `GET /events` | WebSocket of JSON events: status, downloads, search results |
+| `GET /conversations`, `GET/POST/DELETE /conversations/{name}`, `POST …/read` | private messages |
+| `GET/POST /wishes`, `GET/DELETE /wishes/{id}`, `POST /wishes/{id}/seen` | the wishlist: searches repeated in the background |
+| `GET /events` | WebSocket of JSON events: status, downloads, search results, messages, wishes |
 
 ```sh
 TOKEN=$(karmad token)
@@ -159,7 +161,7 @@ scripts that generate usernames; use one fixed account.
 5. ~~`karmad` with REST + WebSocket events + OpenAPI, web UI (Search, Transfers, Browse)~~
 6. Sharing: ~~index and browsing, uploads, answering searches (distributed
    network, as a leaf), UPnP/NAT-PMP~~
-7. Chat, rooms, browse, wishlists
+7. ~~Private messages, wishlist~~, chat rooms
 8. Native client on `karma-client`
 
 ## License

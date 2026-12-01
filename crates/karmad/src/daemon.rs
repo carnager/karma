@@ -1,6 +1,8 @@
 //! The daemon's state and its connection to the Soulseek network.
 
+mod messages;
 mod ports;
+mod wishes;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -26,6 +28,7 @@ use tracing::{info, warn};
 
 use crate::{convert, settings};
 use ports::Ports;
+use wishes::Wishes;
 
 /// First pause before reconnecting; doubles up to [`MAX_RETRY_DELAY`].
 const FIRST_RETRY_DELAY: Duration = Duration::from_secs(5);
@@ -127,6 +130,7 @@ pub struct Daemon {
     /// Whether we're part of the network that carries searches.
     findable: AtomicBool,
     ports: Ports,
+    wishes: Wishes,
     searches: Mutex<BTreeMap<u32, SearchEntry>>,
     events: broadcast::Sender<api::Event>,
     started: Instant,
@@ -181,6 +185,7 @@ impl Daemon {
             client: Mutex::new(None),
             connection: Mutex::new((api::Connection::Connecting, None)),
             findable: AtomicBool::new(false),
+            wishes: Wishes::default(),
             searches: Mutex::new(BTreeMap::new()),
             events,
             started: Instant::now(),
@@ -194,6 +199,7 @@ impl Daemon {
         self.rescan.notify_one();
         tokio::spawn(Arc::clone(self).scan_shares());
         tokio::spawn(Arc::clone(self).forward_port());
+        tokio::spawn(Arc::clone(self).search_wishes());
         tokio::spawn(Arc::clone(self).run())
     }
 
@@ -707,6 +713,7 @@ impl Daemon {
                     let _ = client.set_shares(shares);
                     self.set_connection(api::Connection::Connected, Some(port));
                     self.listening(port, info.own_ip);
+                    self.wishes_connected();
                     self.restore_downloads(&client);
                     let ended = self.pump(events).await;
                     *lock(&self.client) = None;
@@ -795,6 +802,9 @@ impl Daemon {
                 ClientEvent::SearchResult { username, response } => {
                     let search_id = response.token;
                     let result = convert::search_result(username, response);
+                    if self.on_wish_result(search_id, &result) {
+                        continue;
+                    }
                     let mut searches = lock(&self.searches);
                     let Some(entry) = searches.get_mut(&search_id) else {
                         continue;
@@ -810,6 +820,16 @@ impl Daemon {
                     self.publish(api::Event::Status(self.status()));
                 }
                 ClientEvent::Server(ServerResponse::Relogged) => relogged = true,
+                ClientEvent::Server(ServerResponse::MessageUser {
+                    id,
+                    timestamp,
+                    username,
+                    message,
+                    ..
+                }) => self.on_message(id, timestamp, &username, &message),
+                ClientEvent::Server(ServerResponse::WishlistInterval(seconds)) => {
+                    self.set_wish_interval(seconds);
+                }
                 ClientEvent::Server(_) => {}
                 ClientEvent::Closed(error) => {
                     return if relogged {

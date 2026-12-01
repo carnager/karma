@@ -834,3 +834,248 @@ async fn uploads_show_up_and_can_be_cancelled() {
         StatusCode::NOT_FOUND
     );
 }
+
+/// Waits until `uri` answers with something `ready`.
+async fn poll(router: &Router, uri: &str, ready: impl Fn(&Value) -> bool) -> Value {
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let (_, body) = authed(router, "GET", uri, None).await;
+            if ready(&body) {
+                return body;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{uri} never got there"))
+}
+
+#[tokio::test]
+async fn private_messages() {
+    let mut h = connected().await;
+    let mut events = h.daemon.subscribe();
+    h.server.send_message(7, 1000, "bob", "hello");
+    // Saved before the server is told to forget it.
+    let payload = h.server.expect(code::MESSAGE_ACKED).await;
+    assert_eq!(Reader::new(&payload).u32().unwrap(), 7);
+    let (_, list) = authed(&h.router, "GET", "/api/v1/conversations", None).await;
+    assert_eq!(list[0]["username"], "bob");
+    assert_eq!(list[0]["unread"], 1);
+    assert_eq!(list[0]["last"]["text"], "hello");
+    assert_eq!(list[0]["last"]["at"], 1000);
+
+    // Repeated if our acknowledgement got lost; acknowledged again, saved
+    // once. Version queries aren't for people.
+    h.server.send_message(7, 1000, "bob", "hello");
+    h.server.send_message(8, 1001, "eve", "\u{1}VERSION\u{1}");
+    for id in [7, 8] {
+        let payload = h.server.expect(code::MESSAGE_ACKED).await;
+        assert_eq!(Reader::new(&payload).u32().unwrap(), id);
+    }
+    let uri = "/api/v1/conversations/bob";
+    let (_, messages) = authed(&h.router, "GET", uri, None).await;
+    assert_eq!(messages.as_array().unwrap().len(), 1);
+    let (_, list) = authed(&h.router, "GET", "/api/v1/conversations", None).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+
+    // Answering.
+    let (status, sent) = authed(
+        &h.router,
+        "POST",
+        uri,
+        Some(json!({"text": "  hi\nthere\u{7} "})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(sent["outgoing"], true);
+    let payload = h.server.expect(code::MESSAGE_USER).await;
+    let r = &mut Reader::new(&payload);
+    assert_eq!(r.string().unwrap(), "bob");
+    assert_eq!(r.string().unwrap(), "hi there");
+    for (uri, text) in [(uri, " \n "), ("/api/v1/conversations/tester", "me")] {
+        let (status, _) = authed(&h.router, "POST", uri, Some(json!({"text": text}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    let read = format!("{uri}/read");
+    assert_eq!(
+        authed(&h.router, "POST", &read, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (_, list) = authed(&h.router, "GET", "/api/v1/conversations", None).await;
+    assert_eq!(list[0]["unread"], 0);
+    assert_eq!(
+        authed(&h.router, "DELETE", uri, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        authed(&h.router, "DELETE", uri, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    let mut seen = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        match event {
+            karma_api::Event::Message(m) => seen.push(format!("{}:{}", m.username, m.text)),
+            karma_api::Event::ConversationRead { username } => {
+                seen.push(format!("read {username}"));
+            }
+            karma_api::Event::ConversationRemoved { username } => {
+                seen.push(format!("removed {username}"));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        seen,
+        ["bob:hello", "bob:hi there", "read bob", "removed bob"]
+    );
+}
+
+#[tokio::test]
+async fn usernames_with_odd_characters_have_conversations() {
+    let mut h = connected().await;
+    h.server.send_message(1, 1, "a/b ?#%", "hi");
+    h.server.expect(code::MESSAGE_ACKED).await;
+    let uri = "/api/v1/conversations/a%2Fb%20%3F%23%25";
+    let (_, messages) = authed(&h.router, "GET", uri, None).await;
+    assert_eq!(messages[0]["username"], "a/b ?#%");
+}
+
+fn answer(username: &str, token: u32, files: &[&str]) -> Vec<u8> {
+    PeerMessage::FileSearchResponse(SearchResponse {
+        username: username.into(),
+        token,
+        files: files
+            .iter()
+            .map(|name| FileEntry {
+                name: (*name).into(),
+                size: 1,
+                attributes: FileAttributes::default(),
+            })
+            .collect(),
+        slot_free: true,
+        upload_speed: 5,
+        queue_length: 0,
+        private_files: Vec::new(),
+    })
+    .to_frame()
+}
+
+/// Delivers a search answer like a peer would.
+async fn deliver(h: &Harness, username: &str, token: u32, files: &[&str]) -> TcpStream {
+    let port = h.daemon.status().listen_port.unwrap();
+    let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let init = PeerInit::PeerInit {
+        username: username.into(),
+        kind: ConnectionType::Peer,
+        token: 0,
+    };
+    sock.write_all(&init.to_frame()).await.unwrap();
+    sock.write_all(&answer(username, token, files))
+        .await
+        .unwrap();
+    sock
+}
+
+async fn searched(server: &mut FakeServer, code: u32) -> (u32, String) {
+    let payload = server.expect(code).await;
+    let r = &mut Reader::new(&payload);
+    (r.u32().unwrap(), r.string().unwrap())
+}
+
+#[tokio::test]
+async fn wishlist() {
+    let mut h = connected().await;
+    let (status, wish) = authed(
+        &h.router,
+        "POST",
+        "/api/v1/wishes",
+        Some(json!({"query": " rare   song ", "lossless": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(wish["query"], "rare song");
+    let uri = format!("/api/v1/wishes/{}", wish["id"]);
+    for (body, want) in [
+        (json!({"query": "Rare Song"}), StatusCode::CONFLICT),
+        (json!({"query": " "}), StatusCode::BAD_REQUEST),
+    ] {
+        let (status, _) = authed(&h.router, "POST", "/api/v1/wishes", Some(body)).await;
+        assert_eq!(status, want);
+    }
+
+    // Searched for at once, like any search.
+    let (token, query) = searched(&mut h.server, code::FILE_SEARCH).await;
+    assert_eq!(query, "rare song");
+    let _bob = deliver(&h, "bob", token, &["M\\rare song.flac", "M\\rare song.mp3"]).await;
+    let _eve = deliver(&h, "eve", token, &["M\\rare song.mp3"]).await;
+    let body = poll(&h.router, &uri, |b| b["wish"]["fresh"] == 1).await;
+    let files = body["results"][0]["result"]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "only lossless files count");
+    assert_eq!(files[0]["path"], "M\\rare song.flac");
+    // Not mixed up with other searches.
+    let (_, searches) = authed(&h.router, "GET", "/api/v1/searches", None).await;
+    assert_eq!(searches, json!([]));
+
+    let seen = format!("{uri}/seen");
+    authed(&h.router, "POST", &seen, None).await;
+    poll(&h.router, &uri, |b| b["wish"]["fresh"] == 0).await;
+
+    // Searched for again at the server's pace, as a wishlist search.
+    h.server.send_wishlist_interval(1);
+    let (token, query) = searched(&mut h.server, code::WISHLIST_SEARCH).await;
+    assert_eq!(query, "rare song");
+    let _bob = deliver(&h, "bob", token, &["M\\rare song.flac"]).await;
+    let _amy = deliver(&h, "amy", token, &["N\\RARE song.FLAC"]).await;
+    let body = poll(&h.router, &uri, |b| b["wish"]["users"] == 2).await;
+    assert_eq!(body["wish"]["fresh"], 1, "bob had nothing new");
+    let fresh: Vec<_> = body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["fresh"] == true)
+        .map(|r| r["result"]["username"].clone())
+        .collect();
+    assert_eq!(fresh, ["amy"]);
+
+    assert_eq!(
+        authed(&h.router, "DELETE", &uri, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        authed(&h.router, "GET", &uri, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (_, wishes) = authed(&h.router, "GET", "/api/v1/wishes", None).await;
+    assert_eq!(wishes, json!([]));
+}
+
+#[tokio::test]
+async fn wishes_keep_the_pace_and_take_turns() {
+    let server = FakeServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    for query in ["first", "second"] {
+        store.add_wish(query, false).unwrap();
+    }
+    let daemon = Daemon::new(config(server.addr, dir.path()), store);
+    daemon.spawn();
+    let mut server = server;
+    // Due since forever, so one is searched for right after connecting…
+    assert_eq!(
+        searched(&mut server, code::WISHLIST_SEARCH).await.1,
+        "first"
+    );
+    // …but the other waits for the interval.
+    server.send_wishlist_interval(600);
+    let early = tokio::time::timeout(
+        Duration::from_millis(1500),
+        server.expect(code::WISHLIST_SEARCH),
+    );
+    assert!(early.await.is_err(), "searched too early");
+    server.send_wishlist_interval(1);
+    for query in ["second", "first"] {
+        assert_eq!(searched(&mut server, code::WISHLIST_SEARCH).await.1, query);
+    }
+}

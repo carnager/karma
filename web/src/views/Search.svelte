@@ -149,6 +149,17 @@
     }
   }
 
+  const wished = $derived(
+    !!current &&
+      [...karma.wishes.values()].some((w) => w.query.toLowerCase() === current.query.toLowerCase()),
+  );
+
+  async function wish() {
+    if (!current) return;
+    const id = await karma.addWish(current.query, format === "lossless");
+    if (id != null) karma.notify("Added to the wishlist", false, `#/wishlist/${id}`);
+  }
+
   const answered = $derived(current ? current.responses > 0 : false);
   // Answers come within seconds; after that it's probably nothing.
   const late = $derived(current ? karma.now / 1000 - current.started_at > 30 : false);
@@ -220,6 +231,14 @@
         {#if filtered.length !== folders.length}· {folders.length - filtered.length} hidden by filters{/if}
         · {ago(current.started_at, karma.now)}
       </p>
+      <button
+        class="btn-ghost ml-auto h-7 self-center px-2"
+        title="Keep searching for this in the background"
+        disabled={wished}
+        onclick={wish}
+      >
+        <Icon name={wished ? "check" : "star"} size={14} />{wished ? "On the wishlist" : "Add to wishlist"}
+      </button>
     </div>
 
     <!-- Stays in reach while scrolling long result lists. -->

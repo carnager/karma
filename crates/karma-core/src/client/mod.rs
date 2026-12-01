@@ -204,6 +204,7 @@ enum Command {
     Search {
         token: u32,
         query: String,
+        wishlist: bool,
     },
     Download {
         id: DownloadId,
@@ -297,10 +298,22 @@ impl Client {
     /// Starts a network-wide search; results arrive as
     /// [`ClientEvent::SearchResult`] with this token.
     pub fn search(&self, query: &str) -> Result<u32, SessionClosed> {
+        self.start_search(query, false)
+    }
+
+    /// Like [`Client::search`], for searches repeated in the background. The
+    /// server allows one per interval
+    /// ([`ServerResponse::WishlistInterval`]).
+    pub fn wishlist_search(&self, query: &str) -> Result<u32, SessionClosed> {
+        self.start_search(query, true)
+    }
+
+    fn start_search(&self, query: &str, wishlist: bool) -> Result<u32, SessionClosed> {
         let token = self.inner.session.next_token();
         self.command(Command::Search {
             token,
             query: query.to_owned(),
+            wishlist,
         })?;
         Ok(token)
     }
@@ -642,11 +655,17 @@ impl Actor {
 
     async fn on_command(&mut self, command: Command) {
         match command {
-            Command::Search { token, query } => {
+            Command::Search {
+                token,
+                query,
+                wishlist,
+            } => {
                 self.searches.insert(token, 0);
-                let _ = self
-                    .session
-                    .send(ServerRequest::FileSearch { token, query });
+                let _ = self.session.send(if wishlist {
+                    ServerRequest::WishlistSearch { token, query }
+                } else {
+                    ServerRequest::FileSearch { token, query }
+                });
             }
             Command::Download { id, request } => {
                 // A finished download may be started again under its id.

@@ -4,12 +4,14 @@
   import { karma } from "./lib/store.svelte";
   import Browse from "./views/Browse.svelte";
   import Login from "./views/Login.svelte";
+  import Messages from "./views/Messages.svelte";
   import Search from "./views/Search.svelte";
   import Settings from "./views/Settings.svelte";
   import Transfers from "./views/Transfers.svelte";
+  import Wishlist from "./views/Wishlist.svelte";
 
   interface Route {
-    view: "search" | "transfers" | "browse" | "settings";
+    view: "search" | "wishlist" | "messages" | "transfers" | "browse" | "settings";
     arg: string | null;
   }
 
@@ -18,7 +20,7 @@
     const decoded = arg ? decodeURIComponent(arg) : null;
     if (view === "transfers") return { view, arg: arg === "uploads" ? "uploads" : null };
     if (view === "settings") return { view, arg: null };
-    if (view === "browse") return { view, arg: decoded };
+    if (view === "browse" || view === "messages" || view === "wishlist") return { view, arg: decoded };
     return { view: "search", arg: decoded };
   }
 
@@ -41,6 +43,10 @@
       <Transfers tab={route.arg === "uploads" ? "uploads" : "downloads"} />
     {:else if route.view === "settings"}
       <Settings />
+    {:else if route.view === "messages"}
+      <Messages username={route.arg} />
+    {:else if route.view === "wishlist"}
+      <Wishlist wishId={route.arg ? Number(route.arg) : null} />
     {:else if route.view === "browse"}
       <Browse username={route.arg} />
     {:else}

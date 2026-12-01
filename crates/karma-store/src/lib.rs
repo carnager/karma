@@ -4,6 +4,12 @@
 //! keeps the queue on disk. After a restart, [`Store::unfinished`] returns the
 //! downloads to hand back to the client; partial files resume on their own.
 
+mod messages;
+mod wishes;
+
+pub use messages::{StoredConversation, StoredMessage};
+pub use wishes::{StoredWish, StoredWishResult};
+
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, fs};
@@ -40,6 +46,33 @@ const MIGRATIONS: &[&str] = &[
         vbr         INTEGER,
         sample_rate INTEGER,
         bit_depth   INTEGER
+    ) WITHOUT ROWID;",
+    "CREATE TABLE messages (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        username    TEXT NOT NULL,
+        outgoing    INTEGER NOT NULL,
+        text        TEXT NOT NULL,
+        at          INTEGER NOT NULL,
+        read        INTEGER NOT NULL,
+        server_id   INTEGER
+    );
+    CREATE INDEX messages_user ON messages (username, id);
+    CREATE UNIQUE INDEX messages_received ON messages (username, server_id, at)
+        WHERE server_id IS NOT NULL;
+    CREATE TABLE wishes (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        query       TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        lossless    INTEGER NOT NULL,
+        created_at  INTEGER NOT NULL,
+        searched_at INTEGER
+    );
+    CREATE TABLE wish_results (
+        wish_id     INTEGER NOT NULL,
+        username    TEXT NOT NULL,
+        result      TEXT NOT NULL,
+        found_at    INTEGER NOT NULL,
+        fresh       INTEGER NOT NULL,
+        PRIMARY KEY (wish_id, username)
     ) WITHOUT ROWID;",
 ];
 

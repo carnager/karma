@@ -18,16 +18,28 @@
 
   const tabs: { id: string; label: string; icon: IconName; href: string }[] = [
     { id: "search", label: "Search", icon: "search", href: "#/search" },
+    { id: "wishlist", label: "Wishlist", icon: "star", href: "#/wishlist" },
+    { id: "messages", label: "Messages", icon: "message", href: "#/messages" },
     { id: "transfers", label: "Transfers", icon: "transfers", href: "#/transfers" },
     { id: "browse", label: "Browse", icon: "browse", href: "#/browse" },
     { id: "settings", label: "Settings", icon: "settings", href: "#/settings" },
   ];
 
+  const badges: Record<string, number> = $derived({
+    transfers: active,
+    messages: karma.unread,
+    wishlist: karma.freshWishes,
+  });
+
   const openSearch = $derived(view === "search" ? (searchId ?? karma.searches.at(-1)?.id) : null);
 </script>
 
 <svelte:head>
-  <title>{karma.downRate > 0 ? `↓ ${speed(karma.downRate)} · Karma` : "Karma"}</title>
+  <title
+    >{karma.unread > 0 ? `(${karma.unread}) ` : ""}{karma.downRate > 0
+      ? `↓ ${speed(karma.downRate)} · Karma`
+      : "Karma"}</title
+  >
 </svelte:head>
 
 {#snippet dot(className: string)}
@@ -51,8 +63,8 @@
         >
           <Icon name={tab.icon} size={17} class={view === tab.id ? "text-accent" : ""} />
           {tab.label}
-          {#if tab.id === "transfers" && active > 0}
-            <span class="badge ml-auto bg-accent text-accent-fg">{active}</span>
+          {#if badges[tab.id]}
+            <span class="badge ml-auto bg-accent text-accent-fg">{badges[tab.id]}</span>
           {/if}
         </a>
       {/each}
@@ -153,14 +165,14 @@
     {#each tabs as tab (tab.id)}
       <a
         href={tab.href}
-        class="relative flex h-14 flex-1 flex-col items-center justify-center gap-1 text-[11px] font-medium
+        class="relative flex h-14 flex-1 flex-col items-center justify-center gap-1 text-[10px] font-medium
           {view === tab.id ? 'text-accent' : 'text-muted'}"
         aria-current={view === tab.id ? "page" : undefined}
       >
         <Icon name={tab.icon} size={20} />
         {tab.label}
-        {#if tab.id === "transfers" && active > 0}
-          <span class="badge absolute top-1 left-1/2 ml-1.5 h-4 bg-accent px-1 text-accent-fg">{active}</span>
+        {#if badges[tab.id]}
+          <span class="badge absolute top-1 left-1/2 ml-1.5 h-4 bg-accent px-1 text-accent-fg">{badges[tab.id]}</span>
         {/if}
       </a>
     {/each}

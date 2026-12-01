@@ -212,6 +212,9 @@
           </p>
         {/if}
       </div>
+      <a class="btn-outline shrink-0" href="#/messages/{encodeURIComponent(username)}">
+        <Icon name="message" size={15} /><span class="max-sm:hidden">Message</span>
+      </a>
     </div>
   {/if}
 

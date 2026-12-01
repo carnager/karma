@@ -148,6 +148,19 @@ impl FakeServer {
         self.send(w.finish());
     }
 
+    /// Delivers a private message.
+    pub fn send_message(&self, id: u32, at: u32, username: &str, text: &str) {
+        let mut w = Writer::frame_u32(code::MESSAGE_USER);
+        w.u32(id).u32(at).string(username).string(text).bool(true);
+        self.send(w.finish());
+    }
+
+    pub fn send_wishlist_interval(&self, seconds: u32) {
+        let mut w = Writer::frame_u32(code::WISHLIST_INTERVAL);
+        w.u32(seconds);
+        self.send(w.finish());
+    }
+
     pub fn send_cant_connect(&self, token: u32) {
         let mut w = Writer::frame_u32(code::CANT_CONNECT_TO_PEER);
         w.u32(token);

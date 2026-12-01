@@ -9,7 +9,8 @@
   import Segments from "./Segments.svelte";
   import Speed from "./Speed.svelte";
 
-  let { release }: { release: Release } = $props();
+  let { release, fresh }: { release: Release; /** Users whose results are news. */ fresh?: Set<string> } = $props();
+  const isNew = $derived(!!fresh && release.sources.some((s) => fresh.has(s.username)));
   let expanded = $state(false);
   /** Key of the source picked by hand. */
   let chosen = $state<string | null>(null);
@@ -70,7 +71,10 @@
       class="pointer-events-none relative text-muted transition-transform {expanded ? 'rotate-90' : ''}"
     />
     <div class="pointer-events-none relative min-w-0">
-      <h3 class="truncate font-medium">{folder.name}</h3>
+      <h3 class="flex min-w-0 items-center gap-2 font-medium">
+        <span class="truncate">{folder.name}</span>
+        {#if isNew}<span class="badge h-4 shrink-0 bg-accent text-accent-fg">New</span>{/if}
+      </h3>
       <p class="mt-0.5 truncate text-[12px] text-muted">{displayPath(folder.path)}</p>
       <p class="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[12px] text-muted md:hidden">
         <QualityBadge quality={folder.quality} />
@@ -177,6 +181,7 @@
         <a class="text-accent hover:underline" href="#/browse/{encodeURIComponent(folder.username)}">
           Browse {folder.username}
         </a>
+        <a class="text-accent hover:underline" href="#/messages/{encodeURIComponent(folder.username)}">Message</a>
       </p>
     </div>
   {/if}
