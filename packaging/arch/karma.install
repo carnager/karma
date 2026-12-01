@@ -11,8 +11,8 @@ Then run it as a user service and open the web UI with the login link:
   systemctl --user enable --now karmad
   karmad token --url
 
-Forward the listen port (2234 by default, TCP) in your router, or peers
-behind firewalls can't reach you.
+karmad asks your router to forward its port (2234 by default, TCP). If the
+router refuses (Settings in the web UI tells), forward it by hand.
 MESSAGE
 }
 

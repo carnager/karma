@@ -1,180 +1,198 @@
 # Karma
 
-A Soulseek client built as a daemon (`karmad`) with a proper API, a streamlined
-web UI, and later a native desktop client. Everything talks to the daemon over
-the same public API.
+Karma is a Soulseek client in two parts. `karmad` is a daemon that stays
+logged in, runs your transfers and shares your folders. You control it from a
+web UI that's built into it, or from your own scripts: the UI uses the same
+HTTP and WebSocket API as everything else. A native desktop client is planned.
 
-## Layout
+It's written from scratch in Rust, with the UI in Svelte.
 
+## What it does
+
+- **Search** with filters for lossless or lossy, bitrate, sample rate and bit
+  depth. If several people offer the exact same folder, you see it once and
+  can choose who to get it from.
+- **Downloads** survive restarts and resume partial files. If someone goes
+  offline or leaves you stuck in their queue, Karma can get the same file from
+  someone else.
+- **Sharing**: pick folders in the UI. They're watched for changes. Others can
+  find your files by searching, browse them and download them.
+- **Wishlist**: searches that repeat in the background and tell you what's
+  new. Nothing is downloaded on its own.
+- **Chat**: private messages and rooms.
+- **People**: buddies, blocked users, upload priority and notes.
+- Speed limits, browser notifications, a profile with text and picture, and
+  automatic port forwarding over UPnP or NAT-PMP.
+
+## Install
+
+### Arch, from the mooned repository
+
+```sh
+curl -s https://repo.mooned.de/mooned.asc | sudo pacman-key --add -
+sudo pacman-key --lsign-key B097B6C54F621BF24368DD4EFB8B8F5E9BD55164
 ```
-crates/
-  karma-proto   Soulseek wire protocol: framing, message encode/decode. No I/O.
-  karma-core    Async networking on tokio: server connection, session, peer
-                connections (direct and firewalled), listener, and the client
-                (one connection per peer, searches, resumable downloads).
-  karma-config  The TOML config file.
-  karma-portmap Asking the router to forward a port: UPnP IGD, NAT-PMP.
-  karma-shares  Share index: scanning shared folders, audio attributes (lofty).
-  karma-store   Persistent state in SQLite: download queue, audio metadata cache.
-  karma-api     Types of the daemon's HTTP/WebSocket API, shared with clients.
-  karmad        The daemon: stays logged in, keeps the queue, serves the API.
-  karma-testkit Test fixtures (a scriptable fake Soulseek server).
-web/            The web UI: Svelte 5 + Tailwind, embedded in karmad.
+
+Add this to the end of `/etc/pacman.conf`:
+
+```ini
+[mooned]
+Server = https://repo.mooned.de/$arch
 ```
 
-Planned:
+Then run `sudo pacman -Syu karma-git`. Only `x86_64` is built. The recipe is in
+`packaging/arch` if you'd rather run `makepkg -si` yourself.
 
+### From source
+
+You need Rust 1.91 or newer, Node and npm, and a C compiler (for SQLite).
+
+```sh
+(cd web && npm ci && npm run build)   # first: karmad embeds the result
+cargo install --locked --path crates/karmad
 ```
-  karma-client      typed async Rust client for the API (used by the native client and CLI)
-```
 
-The native client builds on `karma-client`, so it never speaks Soulseek
-itself and can run on a different machine than the daemon.
+`contrib/karmad.service` is a systemd user unit for this kind of install.
 
-## Install on Arch
+## Set up
 
-`packaging/arch` holds the recipe for `karma-git`: `makepkg -si` there
-builds and installs it. It installs `karmad` with the web UI built in and
-a systemd user unit:
+Copy the example config and fill in your username and password. The package
+puts it in `/usr/share/doc/karma-git/`; in the source it's
+[`crates/karma-config/config.example.toml`](crates/karma-config/config.example.toml).
 
 ```sh
 mkdir -p ~/.config/karma
 install -m600 /usr/share/doc/karma-git/config.example.toml ~/.config/karma/config.toml
 $EDITOR ~/.config/karma/config.toml
+
 systemctl --user enable --now karmad
-karmad token --url    # opens the web UI logged in
+karmad token --url    # prints a link that logs your browser in
 ```
 
-## Try it
+Soulseek creates the account the first time you log in, and there's no
+password reset. If you lose the password, the account is gone. Instead of
+writing it into the file you can set `password_command`, for example to
+`pass show soulseek`.
+
+An account can only be logged in once. If you use it in another client,
+karmad gets disconnected.
+
+Most settings can be changed in the UI, which writes them back to the config
+file. Karma refuses to start if the file contains a key it doesn't know, so
+typos don't go unnoticed.
+
+Karma asks your router to forward its port (`listen_port`, 2234 by default).
+Settings shows whether the router agreed. If it didn't, forward the TCP port
+by hand.
+
+## Using the web UI
+
+It's at <http://127.0.0.1:5030>. In search results, `/` jumps to the search
+field, `j` and `k` move up and down the list, `Enter` shows a folder's files
+and `d` downloads it.
+
+karmad only listens on your own machine by default and has no TLS. To use it
+from elsewhere, put it behind a reverse proxy that does.
+
+## How downloads behave
+
+- Downloads from people who are offline wait without taking up a slot, and
+  start when the server says they're back.
+- If someone is online but can't be reached, Karma tries again after 1, 2, 4
+  and 8 minutes, then every 15. It gives up after 10 attempts.
+- Karma looks for another source when the current one fails, when it has
+  been offline or unreachable for 5 minutes, or when the remote queue hasn't
+  moved for 30. The other file has to be the same size, and either have the
+  same name or be in a folder whose audio files all match in size. Set
+  `switch_sources = false` under `[downloads]` to turn this off.
+
+The queue is kept in `~/.local/state/karma/karma.db` (or under
+`$XDG_STATE_HOME`), along with messages, wishes, rooms and users.
+
+## API
+
+Everything is under `http://127.0.0.1:5030/api/v1`. Send the token from
+`karmad token` as `Authorization: Bearer <token>`. For the WebSocket you can
+use `?token=` instead. The OpenAPI description at `/api/v1/openapi.json` needs
+no token.
 
 ```sh
-cargo test --workspace
-
-# Log in and watch what the server sends.
-cargo run -p karma-core --example login -- --seconds 30
-
-# Connect to a user, show their info and browse their shares.
-cargo run -p karma-core --example peer -- --user SOMEONE
-
-# Search and print results as they arrive.
-cargo run -p karma-core --example search -- "artist album" --seconds 20
-
-# Queue downloads and run the queue; it survives restarts and partial files
-# resume. Without arguments it continues the saved queue; --list shows it.
-cargo run -p karma-core --example download -- --user SOMEONE --path 'Music\Album\01.flac'
-cargo run -p karma-core --example download
-cargo run -p karma-core --example download -- --list
+curl -H "Authorization: Bearer $(karmad token)" \
+     -H 'content-type: application/json' \
+     -d '{"query":"artist album"}' \
+     http://127.0.0.1:5030/api/v1/searches
 ```
-
-The queue lives in `~/.local/state/karma/karma.db` (`$XDG_STATE_HOME`). Downloads from users who are
-offline wait (without taking a download slot) and continue when the server
-reports them back online. Users who are online but unreachable are retried
-with growing pauses (1, 2, 4, 8, then every 15 minutes; 10 attempts).
-
-karmad gets a file from someone else if its source fails, is offline or
-unreachable for 5 minutes, or keeps us in a queue that doesn't move for 30.
-Only the very same file will do: of the exact same size, and either by the
-same name or in a folder whose audio files all have the same sizes. Other
-sources come from search results. `[downloads] switch_sources = false` turns
-it off.
-
-## The daemon
-
-```sh
-cargo run -p karmad            # connects, reconnects, resumes the queue
-cargo run -p karmad -- token   # prints the API token
-```
-
-The API lives under `http://127.0.0.1:5030/api/v1` (`[api] listen` in the
-config). Every route needs the token, as `Authorization: Bearer <token>`, or
-`?token=` for the WebSocket; the `OpenAPI` description at `/api/v1/openapi.json`
-is public.
 
 | Route | |
 |---|---|
-| `GET /status` | account, connection state, listen port, whether searches reach us, whether the router lets peers in |
-| `POST /connect` | reconnect now (e.g. after the account was used elsewhere) |
+| `GET /status` | account, connection, port, whether others can find and reach us |
+| `POST /connect` | reconnect now, e.g. after using the account elsewhere |
 | `GET/POST /searches`, `GET/DELETE /searches/{id}` | searches and their results |
 | `GET/POST /downloads`, `DELETE /downloads/{id}` | the download queue |
-| `DELETE /downloads?state=finished` | forget finished (or `completed`, `failed`, `cancelled`) downloads |
-| `GET /downloads/{id}/sources`, `POST /downloads/switch` | who else has the very same file; get it from them |
+| `DELETE /downloads?state=finished` | clear finished downloads (or `completed`, `failed`, `cancelled`) |
 | `POST /downloads/{id}/retry` | start a failed or cancelled download again |
-| `GET /users/{name}/info`, `/picture`, `/shares` | ask a user about themselves, browse their files |
-| `GET/PUT /settings` | folders, limits, port, profile text and more; saved to the config file |
-| `GET /directories?path=` | subfolders on the daemon's machine, for picking folders remotely |
-| `GET /shares`, `POST /shares/rescan` | what's shared, scan progress, rescan after adding files |
-| `GET /uploads`, `DELETE /uploads/{id}`, `DELETE /uploads` | files others download from us; cancel, clear finished |
+| `GET /downloads/{id}/sources`, `POST /downloads/switch` | who else has the file, and getting it from them |
+| `GET /uploads`, `DELETE /uploads/{id}`, `DELETE /uploads` | what others download from us; cancel one, clear finished |
 | `GET /users`, `PUT /users/{name}` | buddies, blocked users, upload priority, notes |
-| `GET/PUT/DELETE /profile/picture` | our picture; the text is a setting |
-| `GET /rooms`, `/rooms/public`, `GET/PUT/POST/DELETE /rooms/joined/{name}`, `POST …/read` | chat rooms |
+| `GET /users/{name}/info`, `/picture`, `/shares` | someone's profile and shared files |
 | `GET /conversations`, `GET/POST/DELETE /conversations/{name}`, `POST …/read` | private messages |
-| `GET/POST /wishes`, `GET/DELETE /wishes/{id}`, `POST /wishes/{id}/seen` | the wishlist: searches repeated in the background |
-| `GET /events` | WebSocket of JSON events: status, downloads, search results, messages, wishes |
+| `GET /rooms`, `/rooms/public`, `GET/PUT/POST/DELETE /rooms/joined/{name}`, `POST …/read` | chat rooms |
+| `GET/POST /wishes`, `GET/DELETE /wishes/{id}`, `POST /wishes/{id}/seen` | the wishlist |
+| `GET /shares`, `POST /shares/rescan` | what's shared, scan progress, scan again |
+| `GET/PUT /settings` | settings, saved to the config file |
+| `GET/PUT/DELETE /profile/picture` | our picture; the profile text is a setting |
+| `GET /directories?path=` | folders on the daemon's machine, for folder pickers |
+| `GET /events` | WebSocket with everything that changes: status, settings, shares, searches, transfers, messages, rooms, users, wishes |
 
-```sh
-TOKEN=$(karmad token)
-curl -H "Authorization: Bearer $TOKEN" -d '{"query":"artist album"}' \
-     -H 'content-type: application/json' http://127.0.0.1:5030/api/v1/searches
+## Development
+
+```
+crates/
+  karma-proto    the Soulseek protocol: messages to bytes and back, no I/O
+  karma-core     networking: server, peers, searches, transfers, chat
+  karma-shares   scans and indexes shared folders, reads audio properties
+  karma-store    SQLite: downloads, messages, wishes, users, rooms, audio cache
+  karma-portmap  port forwarding over UPnP and NAT-PMP
+  karma-config   the config file
+  karma-api      types of the HTTP/WebSocket API
+  karmad         the daemon
+  karma-testkit  a fake Soulseek server for tests
+web/             the web UI: Svelte 5 and Tailwind
 ```
 
-`contrib/karmad.service` runs it as a systemd user service.
+`cargo test --workspace` runs the tests. Debug builds of karmad read the UI
+from `web/dist`, so after `npm run build` a reload is enough. For hot
+reloading, run karmad and `npm run dev` in `web/`.
 
-## Web UI
+When the API changes, run `npm run gen:api` in `web/` to regenerate the
+TypeScript types, then `npm run check`.
 
-karmad serves the UI at `http://127.0.0.1:5030`. `karmad token --url` prints
-a link that logs the browser in; the token stays in the browser's local
-storage.
-
-Search results that several users offer as the exact same audio files show
-once, with a choice of source. Keys: `/` search, `j`/`k` move through results,
-`Enter` show files, `d` download.
+karma-core has a few examples for trying the network code without the daemon.
+They log in with the account from your config, so stop karmad first.
 
 ```sh
-cd web && npm install && npm run build   # before building karmad for release
-cargo build --release -p karmad          # embeds web/dist
+cargo run -p karma-core --example login -- --seconds 30
+cargo run -p karma-core --example peer -- --user SOMEONE
+cargo run -p karma-core --example search -- "artist album" --seconds 20
+cargo run -p karma-core --example download -- --user SOMEONE --path 'Music\Album\01.flac'
 ```
 
-Debug builds read `web/dist` from disk, so a rebuilt UI shows up on reload.
-For hot reloading, run karmad and `npm run dev` in `web/` (it forwards the
-API). After changing the API, `npm run gen:api` regenerates the TypeScript
-types from karmad's `OpenAPI` description, and `npm run check` type-checks.
+### Protocol
 
-## Configuration
+The main reference is `doc/SLSKPROTOCOL.md` from Nicotine+, plus soulseek-rs
+where that leaves things open. Karma makes up no extensions of its own:
+working with Nicotine+, SoulseekQt and slskd matters more.
 
-`~/.config/karma/config.toml` (or `$XDG_CONFIG_HOME/karma/config.toml`); the
-documented format is in
-[`crates/karma-config/config.example.toml`](crates/karma-config/config.example.toml).
-Unknown keys are errors. The password can come from `password_command`
-(e.g. `pass show soulseek`) instead of the file.
+Karma logs in as version 177, which is meant for experimental clients. It
+doesn't have a version number of its own yet.
 
-Soulseek creates an account on first login and has no password reset, so the
-config (or your password manager) is the only copy. Server rules forbid
-scripts that generate usernames; use one fixed account.
+### Missing so far
 
-## Protocol notes
-
-- Reference: Nicotine+ `doc/SLSKPROTOCOL.md`.
-- We log in as major version `177`, which is reserved for experimental clients.
-  Request a dedicated version from the Soulseek admins before a public release.
-- soulseek-rs (MIT) is a second reference for behaviour the spec leaves
-  implicit, and a local interop partner: Karma browses a soulseek-rs instance
-  over both the direct and the firewalled path.
-- Don't invent protocol extensions. Interoperability with Nicotine+, SoulseekQt
-  and slskd comes first.
-
-## Roadmap
-
-1. ~~Server framing, login~~
-2. ~~Peer connections: direct, indirect (`ConnectToPeer`/`PierceFirewall`), listener~~
-3. ~~Searching and streaming search results~~
-4. ~~Downloads: queueing, transfer negotiation, resume, persistent queue,
-   limits~~
-5. ~~`karmad` with REST + WebSocket events + OpenAPI, web UI (Search, Transfers, Browse)~~
-6. Sharing: ~~index and browsing, uploads, answering searches (distributed
-   network, as a leaf), UPnP/NAT-PMP~~
-7. ~~Private messages, wishlist, chat rooms, buddies~~
-8. Native client on `karma-client`
+- The native client, and the Rust client library (`karma-client`) it will use.
+- The upload queue is lost when karmad restarts. Others have to ask again.
+- In the distributed search network, Karma is only a leaf: it answers searches
+  but doesn't pass them on.
 
 ## License
 
-GPL-3.0-or-later; see [LICENSE](LICENSE).
+GPL-3.0-or-later, see [LICENSE](LICENSE).

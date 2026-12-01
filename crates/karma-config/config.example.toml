@@ -62,7 +62,7 @@ password = "your-password"
 # description = "Be patient, I have few slots."
 
 [api]
-# Where karmad's HTTP API (and later the web UI) listens. Keep it on
+# Where karmad's web UI and HTTP API listen. Keep it on
 # 127.0.0.1 unless you put it behind a TLS proxy: every request needs the
 # token from `karmad token`, but the traffic itself is not encrypted.
 # listen = "127.0.0.1:5030"
