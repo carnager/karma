@@ -33,6 +33,7 @@ fn config(server: SocketAddr, download_dir: &std::path::Path) -> DaemonConfig {
             password: Secret::new("pw"),
             listen_port: 0,
             login_timeout: TIMEOUT,
+            max_pending_peers: karma_core::session::DEFAULT_MAX_PENDING_PEERS,
         },
         client: ClientConfig::default(),
         download_dir: download_dir.to_owned(),

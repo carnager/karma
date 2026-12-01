@@ -7,6 +7,7 @@
 pub mod api;
 mod convert;
 pub mod daemon;
+pub mod open_files;
 mod settings;
 pub mod token;
 pub mod ui;

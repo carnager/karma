@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::{FakeServer, TIMEOUT, closed_port, listen_addr, session};
 use karma_core::{PeerConnectError, SessionEvent, peer};
 use karma_proto::peer_init::PeerInit;
@@ -236,4 +238,43 @@ async fn user_without_port_is_reached_indirectly() {
         .unwrap()
         .unwrap();
     assert!(result.is_ok(), "{result:?}");
+}
+
+#[tokio::test]
+async fn a_flood_of_connection_requests_waits_its_turn() {
+    async fn accepted(listener: &TcpListener) -> Vec<TcpStream> {
+        let mut all = Vec::new();
+        while let Ok(conn) =
+            tokio::time::timeout(Duration::from_millis(300), listener.accept()).await
+        {
+            all.push(conn.unwrap().0);
+        }
+        all
+    }
+
+    let server = FakeServer::start().await;
+    let (_session, mut events) = common::session_with(&server, 3).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    for token in 0..10 {
+        server.send_connect_to_peer("results", addr, token);
+    }
+    // Nobody takes over the first ones yet.
+    let mut open = accepted(&listener).await;
+    assert_eq!(open.len(), 3);
+
+    // Transfers don't wait behind them.
+    server.send_connect_to_peer_as("transfer", addr, 99, "F");
+    assert_eq!(accepted(&listener).await.len(), 1);
+
+    // Taking them over makes room for the others.
+    let mut taken = Vec::new();
+    while taken.len() < 11 {
+        let event = tokio::time::timeout(TIMEOUT, events.recv()).await.unwrap();
+        if let Some(SessionEvent::Peer(peer)) = event {
+            taken.push(peer.username.clone());
+        }
+    }
+    open.extend(accepted(&listener).await);
+    assert_eq!(open.len(), 10);
 }

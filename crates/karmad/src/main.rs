@@ -14,7 +14,7 @@ use std::time::Duration;
 use karma_config::Config;
 use karma_core::{ClientConfig, SessionConfig};
 use karma_store::Store;
-use karmad::{Daemon, DaemonConfig, api, token};
+use karmad::{Daemon, DaemonConfig, api, open_files, token};
 use tracing::info;
 
 #[derive(Default)]
@@ -99,6 +99,7 @@ async fn run() -> Result<(), String> {
         return Ok(());
     }
     let store = Store::open(&db).map_err(|e| e.to_string())?;
+    let limits = open_files::limits(open_files::raise(), config.network.max_peer_connections);
     let daemon = Daemon::new(
         DaemonConfig {
             session: SessionConfig {
@@ -107,10 +108,11 @@ async fn run() -> Result<(), String> {
                 password: config.soulseek.password().map_err(|e| e.to_string())?,
                 listen_port: config.network.listen_port,
                 login_timeout: Duration::from_secs(30),
+                max_pending_peers: limits.max_pending_peers,
             },
             client: ClientConfig {
                 max_active_downloads: config.downloads.max_active,
-                max_peer_connections: config.network.max_peer_connections,
+                max_peer_connections: limits.max_peer_connections,
                 upload_slots: config.shares.upload_slots,
                 ..ClientConfig::default()
             },

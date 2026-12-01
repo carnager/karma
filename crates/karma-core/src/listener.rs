@@ -7,12 +7,13 @@ use std::time::Duration;
 
 use karma_proto::peer_init::PeerInit;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::{debug, info, warn};
 
 use crate::peer;
 
-/// Unfinished handshakes we serve at once; the rest wait to be accepted.
+/// Accepted connections nobody has taken over yet; the rest wait to be
+/// accepted.
 const MAX_HANDSHAKES: usize = 128;
 
 /// Pause after a failed accept. The failure worth pausing for is running out
@@ -24,6 +25,8 @@ pub(crate) struct Handshake {
     pub init: PeerInit,
     pub stream: TcpStream,
     pub addr: SocketAddr,
+    /// Its place among the unfinished connections.
+    pub slot: OwnedSemaphorePermit,
 }
 
 /// Binds the peer listener on all interfaces. If `port` is taken (another
@@ -62,14 +65,19 @@ pub(crate) async fn run(listener: TcpListener, handshakes: mpsc::Sender<Handshak
         };
         let handshakes = handshakes.clone();
         tokio::spawn(async move {
-            let _permit = permit;
             if let Err(error) = stream.set_nodelay(true) {
                 debug!(%addr, %error, "could not set TCP_NODELAY");
             }
             match peer::read_init(&mut stream).await {
                 Ok(init) => {
                     debug!(%addr, ?init, "peer handshake");
-                    let _ = handshakes.send(Handshake { init, stream, addr }).await;
+                    let handshake = Handshake {
+                        init,
+                        stream,
+                        addr,
+                        slot: permit,
+                    };
+                    let _ = handshakes.send(handshake).await;
                 }
                 // Peers that connect and go away are routine.
                 Err(error) => debug!(%addr, %error, "no usable init message"),

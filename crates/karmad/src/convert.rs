@@ -2,7 +2,7 @@
 
 use karma_api as api;
 use karma_core::{DownloadState, UploadState};
-use karma_proto::peer::{FileEntry, SearchResponse, SharedFileList};
+use karma_proto::peer::{FileEntry, SearchResponse, SharedFileList, SharedFolder};
 use karma_store::StoredDownload;
 
 pub fn download(d: &StoredDownload) -> api::Download {
@@ -35,21 +35,21 @@ pub fn download_state(state: &DownloadState) -> api::DownloadState {
     }
 }
 
-pub fn search_result(username: String, response: &SearchResponse) -> api::SearchResult {
+pub fn search_result(username: String, response: SearchResponse) -> api::SearchResult {
     api::SearchResult {
         username,
         slot_free: response.slot_free,
         upload_speed: response.upload_speed,
         queue_length: response.queue_length,
         // Private files can't be downloaded by us; leave them out.
-        files: response.files.iter().map(file).collect(),
+        files: response.files.into_iter().map(file).collect(),
     }
 }
 
-pub fn file(f: &FileEntry) -> api::File {
-    let a = &f.attributes;
+pub fn file(f: FileEntry) -> api::File {
+    let a = f.attributes;
     api::File {
-        path: f.name.clone(),
+        path: f.name,
         size: f.size,
         bitrate: a.bitrate,
         duration: a.duration,
@@ -60,25 +60,26 @@ pub fn file(f: &FileEntry) -> api::File {
 }
 
 /// A share listing, with each file's full remote path so it can be passed
-/// straight to a download.
-pub fn shares(username: &str, list: &SharedFileList) -> api::Shares {
+/// straight to a download. Takes the listing apart on the way, so the memory
+/// of a huge one isn't needed twice.
+pub fn shares(username: &str, list: SharedFileList) -> api::Shares {
+    let folder = |folder: SharedFolder| {
+        let path = folder.path;
+        api::Folder {
+            files: folder
+                .files
+                .into_iter()
+                .map(|mut f| {
+                    f.name = format!("{path}\\{}", f.name);
+                    file(f)
+                })
+                .collect(),
+            path,
+        }
+    };
     api::Shares {
         username: username.to_owned(),
-        folders: list
-            .folders
-            .iter()
-            .map(|folder| api::Folder {
-                path: folder.path.clone(),
-                files: folder
-                    .files
-                    .iter()
-                    .map(|f| api::File {
-                        path: format!("{}\\{}", folder.path, f.name),
-                        ..file(f)
-                    })
-                    .collect(),
-            })
-            .collect(),
+        folders: list.folders.into_iter().map(folder).collect(),
     }
 }
 

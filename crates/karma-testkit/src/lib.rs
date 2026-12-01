@@ -101,12 +101,23 @@ impl FakeServer {
     }
 
     pub fn send_connect_to_peer(&self, username: &str, addr: SocketAddr, token: u32) {
+        self.send_connect_to_peer_as(username, addr, token, "P");
+    }
+
+    /// Like [`Self::send_connect_to_peer`], for any kind of connection.
+    pub fn send_connect_to_peer_as(
+        &self,
+        username: &str,
+        addr: SocketAddr,
+        token: u32,
+        kind: &str,
+    ) {
         let SocketAddr::V4(addr) = addr else {
             panic!("IPv4 only")
         };
         let mut w = Writer::frame_u32(code::CONNECT_TO_PEER);
         w.string(username)
-            .string("P")
+            .string(kind)
             .ipv4(*addr.ip())
             .u32(u32::from(addr.port()))
             .u32(token)
@@ -155,12 +166,20 @@ fn replies_for_login() -> Vec<u8> {
 }
 
 pub async fn session(server: &FakeServer) -> (Session, mpsc::Receiver<SessionEvent>) {
+    session_with(server, karma_core::session::DEFAULT_MAX_PENDING_PEERS).await
+}
+
+pub async fn session_with(
+    server: &FakeServer,
+    max_pending_peers: usize,
+) -> (Session, mpsc::Receiver<SessionEvent>) {
     let (session, _, events) = Session::connect(SessionConfig {
         server: server.addr.to_string(),
         username: "tester".into(),
         password: Secret::new("pw"),
         listen_port: 0,
         login_timeout: TIMEOUT,
+        max_pending_peers,
     })
     .await
     .unwrap();
@@ -194,6 +213,7 @@ pub async fn client_with(
             password: Secret::new("pw"),
             listen_port: 0,
             login_timeout: TIMEOUT,
+            max_pending_peers: karma_core::session::DEFAULT_MAX_PENDING_PEERS,
         },
         config,
     )

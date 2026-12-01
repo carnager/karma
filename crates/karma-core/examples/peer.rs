@@ -98,6 +98,7 @@ async fn run() -> Result<(), String> {
         password: config.soulseek.password().map_err(|e| e.to_string())?,
         listen_port: config.network.listen_port,
         login_timeout: Duration::from_secs(15),
+        max_pending_peers: karma_core::session::DEFAULT_MAX_PENDING_PEERS,
     };
 
     let (session, _, mut events) = Session::connect(session_config)

@@ -14,7 +14,7 @@ pub use uploads::{UploadId, UploadState, UploadUpdate};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
@@ -51,6 +51,14 @@ pub const USER_INFO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Reason we give peers that ask for files we don't share.
 const NOT_SHARED: &str = "File not shared.";
+
+/// How long a new connection gets to bring (or take) something before it may
+/// be closed to make room.
+const DELIVERY_TIME: Duration = Duration::from_secs(5);
+
+/// How long a connection that was replaced by a newer one to the same peer
+/// may still bring messages.
+const REPLACED_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Limits that keep the client within its means.
 #[derive(Debug, Clone, Copy)]
@@ -255,6 +263,7 @@ impl Client {
             internal_rx,
             events: event_tx,
             peers: HashMap::new(),
+            live_links: Arc::default(),
             next_link: 0,
             searches: HashMap::new(),
             downloads: HashMap::new(),
@@ -458,6 +467,9 @@ enum Link {
         outgoing: mpsc::UnboundedSender<PeerMessage>,
         task: AbortHandle,
         last_used: Instant,
+        attached: Instant,
+        /// Whether the peer sent us anything here.
+        heard: bool,
     },
 }
 
@@ -483,6 +495,8 @@ struct Actor {
     internal_rx: mpsc::UnboundedReceiver<Internal>,
     events: mpsc::Sender<ClientEvent>,
     peers: HashMap<String, Link>,
+    /// Open message connections, counting those that were replaced.
+    live_links: Arc<AtomicUsize>,
     next_link: u64,
     /// Files reported so far, per search token.
     searches: HashMap<u32, usize>,
@@ -773,8 +787,12 @@ impl Actor {
                 Err(failure) => self.on_connect_failed(username, failure).await,
             },
             Internal::Message { username, message } => {
-                if let Some(Link::Up { last_used, .. }) = self.peers.get_mut(&username) {
+                if let Some(Link::Up {
+                    last_used, heard, ..
+                }) = self.peers.get_mut(&username)
+                {
                     *last_used = Instant::now();
+                    *heard = true;
                 }
                 self.on_peer_message(username, message).await;
             }
@@ -879,8 +897,8 @@ impl Actor {
             ConnectFailure::Offline => "user is offline".to_owned(),
             ConnectFailure::Failed(reason) => reason.clone(),
         };
-        answer_all(&mut self.browses, &username, &Err(reason.clone()));
-        answer_all(&mut self.infos, &username, &Err(reason));
+        answer_all(&mut self.browses, &username, Err(reason.clone()));
+        answer_all(&mut self.infos, &username, Err(reason));
         let state = match failure {
             // The user came back while we were trying: try again.
             ConnectFailure::Offline if stale => {
@@ -1034,10 +1052,10 @@ impl Actor {
                 self.send_to(&username, reply);
             }
             PeerMessage::SharedFileListResponse(list) => {
-                answer_all(&mut self.browses, &username, &Ok(list));
+                answer_all(&mut self.browses, &username, Ok(list));
             }
             PeerMessage::UserInfoResponse(info) => {
-                answer_all(&mut self.infos, &username, &Ok(info));
+                answer_all(&mut self.infos, &username, Ok(info));
             }
             other => debug!(
                 peer = username,
@@ -1283,35 +1301,53 @@ impl Actor {
     }
 
     /// Frees a connection slot for `username` if we're at the limit, by
-    /// closing the least recently used connection nobody depends on.
+    /// closing the least recently used connections nobody depends on.
     /// Returns whether a slot is free.
+    ///
+    /// New connections keep theirs until they brought something: in a flood
+    /// of search results, closing them right away would lose what they're
+    /// about to deliver. Until then there may be twice as many connections.
     fn make_room(&mut self, username: &str) -> bool {
-        let open = self
-            .peers
-            .values()
-            .filter(|l| matches!(l, Link::Up { .. }))
-            .count();
-        if open < self.config.max_peer_connections {
-            return true;
+        let max = self.config.max_peer_connections;
+        let mut open = 0;
+        let mut fresh = false;
+        let mut victims: Vec<(Instant, String)> = Vec::new();
+        for (name, link) in &self.peers {
+            let Link::Up {
+                last_used,
+                attached,
+                heard,
+                ..
+            } = link
+            else {
+                continue;
+            };
+            open += 1;
+            if name == username || self.needs_link(name) {
+                continue;
+            }
+            if *heard || attached.elapsed() >= DELIVERY_TIME {
+                victims.push((*last_used, name.clone()));
+            } else {
+                fresh = true;
+            }
         }
-        let victim = self
-            .peers
-            .iter()
-            .filter_map(|(name, link)| match link {
-                Link::Up { last_used, .. } if name != username => Some((name, *last_used)),
-                _ => None,
-            })
-            .filter(|(name, _)| !self.needs_link(name))
-            .min_by_key(|(_, last_used)| *last_used)
-            .map(|(name, _)| name.clone());
-        let Some(victim) = victim else {
-            return false;
-        };
-        debug!(peer = victim, "closing least recently used peer connection");
-        if let Some(Link::Up { task, .. }) = self.peers.remove(&victim) {
-            task.abort();
+        let mut closing = 0;
+        if open >= max {
+            victims.sort_unstable();
+            for (_, victim) in victims.into_iter().take(open + 1 - max) {
+                debug!(peer = victim, "closing least recently used peer connection");
+                if let Some(Link::Up { task, .. }) = self.peers.remove(&victim) {
+                    task.abort();
+                }
+                open -= 1;
+                closing += 1;
+            }
         }
-        true
+        // Counts replaced connections too. They close by themselves, unless
+        // someone opens them faster than that.
+        let live = self.live_links.load(Ordering::Relaxed);
+        live.saturating_sub(closing) < max * 2 && (open < max || fresh)
     }
 
     /// Makes `stream` the message connection to `username`.
@@ -1332,6 +1368,7 @@ impl Actor {
             stream,
             rx,
             self.internal_tx.clone(),
+            LiveLink::new(&self.live_links),
         ));
         let previous = self.peers.insert(
             username.clone(),
@@ -1340,6 +1377,8 @@ impl Actor {
                 outgoing: outgoing.clone(),
                 task: task.abort_handle(),
                 last_used: Instant::now(),
+                attached: Instant::now(),
+                heard: false,
             },
         );
         if let Some(Link::Connecting { queue, .. }) = previous {
@@ -1397,15 +1436,22 @@ fn awaited<T>(waiting: &HashMap<String, Vec<oneshot::Sender<T>>>, username: &str
         .is_some_and(|waiters| waiters.iter().any(|w| !w.is_closed()))
 }
 
-/// Hands `answer` to everyone waiting for `username`.
+/// Hands `answer` to everyone waiting for `username`. Only several waiters
+/// cost copies: share listings can be huge.
 fn answer_all<T: Clone>(
     waiting: &mut HashMap<String, Vec<oneshot::Sender<T>>>,
     username: &str,
-    answer: &T,
+    answer: T,
 ) {
-    for waiter in waiting.remove(username).unwrap_or_default() {
+    let mut waiters = waiting.remove(username).unwrap_or_default();
+    waiters.retain(|w| !w.is_closed());
+    let Some(last) = waiters.pop() else {
+        return;
+    };
+    for waiter in waiters {
         let _ = waiter.send(answer.clone());
     }
+    let _ = last.send(answer);
 }
 
 /// The wait before the next attempt after `failures` failed ones: `base`,
@@ -1418,6 +1464,22 @@ fn retry_delay(base: Duration, failures: u32) -> Duration {
     base * factor
 }
 
+/// Counts a message connection as open while it exists.
+struct LiveLink(Arc<AtomicUsize>);
+
+impl LiveLink {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for LiveLink {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Pumps one peer connection: writes what the actor sends, reads what the
 /// peer sends, and closes after [`IDLE_TIMEOUT`] without incoming messages.
 async fn run_link(
@@ -1426,12 +1488,18 @@ async fn run_link(
     stream: TcpStream,
     mut outgoing: mpsc::UnboundedReceiver<PeerMessage>,
     internal: mpsc::UnboundedSender<Internal>,
+    _live: LiveLink,
 ) {
     let (mut sink, mut source) = Framed::new(stream, MessageCodec::peer()).split();
     // Once the actor replaces this link we stop writing but keep reading:
     // the peer may still answer here.
     let mut writable = true;
     loop {
+        let timeout = if writable {
+            IDLE_TIMEOUT
+        } else {
+            REPLACED_TIMEOUT
+        };
         tokio::select! {
             message = outgoing.recv(), if writable => match message {
                 Some(message) => {
@@ -1443,7 +1511,7 @@ async fn run_link(
                 }
                 None => writable = false,
             },
-            next = tokio::time::timeout(IDLE_TIMEOUT, source.next()) => match next {
+            next = tokio::time::timeout(timeout, source.next()) => match next {
                 Err(_) => {
                     debug!(peer = %username, "closing idle peer connection");
                     break;

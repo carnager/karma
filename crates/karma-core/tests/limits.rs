@@ -137,7 +137,13 @@ async fn idle_connections_make_room_for_new_ones() {
     let addr = listen_addr(client.session());
 
     let mut carol = connect_as(addr, "carol").await;
-    // Give the client a moment to register carol before dave arrives.
+    let hello = PeerMessage::FolderContentsResponse {
+        token: 0,
+        folder: String::new(),
+        folders: Vec::new(),
+    };
+    carol.write_all(&hello.to_frame()).await.unwrap();
+    // Give the client a moment to hear carol before dave arrives.
     tokio::time::sleep(Duration::from_millis(100)).await;
     let mut dave = connect_as(addr, "dave").await;
 
@@ -146,6 +152,55 @@ async fn idle_connections_make_room_for_new_ones() {
         "carol should have been evicted"
     );
     assert!(!gets_closed(&mut dave).await, "dave should stay connected");
+}
+
+#[tokio::test]
+async fn new_connections_may_deliver_first() {
+    let server = FakeServer::start().await;
+    let (client, mut events) = client_with(
+        &server,
+        ClientConfig {
+            max_peer_connections: 1,
+            ..config()
+        },
+    )
+    .await;
+    let token = client.search("anything").unwrap();
+    let addr = listen_addr(client.session());
+    let mut carol = connect_as(addr, "carol").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut dave = connect_as(addr, "dave").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Both are over the limit, but neither said anything yet.
+    let mut eve = connect_as(addr, "eve").await;
+    assert!(
+        gets_closed(&mut eve).await,
+        "there's an end to the overdraft"
+    );
+    for (name, sock) in [("carol", &mut carol), ("dave", &mut dave)] {
+        let response = PeerMessage::FileSearchResponse(SearchResponse {
+            username: name.into(),
+            token,
+            files: Vec::new(),
+            slot_free: true,
+            upload_speed: 0,
+            queue_length: 0,
+            private_files: Vec::new(),
+        });
+        sock.write_all(&response.to_frame()).await.unwrap();
+        loop {
+            let event = tokio::time::timeout(TIMEOUT, events.recv()).await;
+            match event.expect("result lost").expect("client ended") {
+                ClientEvent::SearchResult { username, .. } if username == name => break,
+                _ => {}
+            }
+        }
+    }
+    // Now they can be closed again.
+    let mut frank = connect_as(addr, "frank").await;
+    assert!(gets_closed(&mut carol).await);
+    assert!(!gets_closed(&mut frank).await);
 }
 
 #[tokio::test]

@@ -664,7 +664,7 @@ impl Daemon {
 
     pub async fn shares(&self, username: &str) -> Result<api::Shares, DaemonError> {
         let list = self.client()?.browse(username).await.map_err(peer_error)?;
-        Ok(convert::shares(username, &list))
+        Ok(convert::shares(username, list))
     }
 
     // --- the connection ---
@@ -775,7 +775,7 @@ impl Daemon {
                 }
                 ClientEvent::SearchResult { username, response } => {
                     let search_id = response.token;
-                    let result = convert::search_result(username, &response);
+                    let result = convert::search_result(username, response);
                     let mut searches = lock(&self.searches);
                     let Some(entry) = searches.get_mut(&search_id) else {
                         continue;

@@ -16,7 +16,7 @@ use karma_proto::server::{ServerRequest, ServerResponse};
 use karma_proto::types::{ConnectionType, Secret, UserStatus};
 use thiserror::Error;
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tracing::debug;
 
 use crate::client::distributed::no_parent;
@@ -30,6 +30,13 @@ pub const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long the server gets to answer an address lookup.
 pub const PEER_ADDRESS_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a peer that asked us to connect to it may wait for its turn. It
+/// gives up on us about then.
+const ANSWER_TURN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Default for [`SessionConfig::max_pending_peers`].
+pub const DEFAULT_MAX_PENDING_PEERS: usize = 1000;
+
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
     /// Server address as `host:port`.
@@ -39,6 +46,9 @@ pub struct SessionConfig {
     /// Port to accept peer connections on; falls back to a free one if taken.
     pub listen_port: u16,
     pub login_timeout: Duration,
+    /// Connections we open at once because peers asked for it. A search
+    /// brings thousands of such requests, and many lead nowhere.
+    pub max_pending_peers: usize,
 }
 
 /// Things the session tells its owner about.
@@ -63,6 +73,8 @@ pub struct IncomingPeer {
     pub addr: SocketAddr,
     /// Ready for messages: the init handshake is done.
     pub stream: TcpStream,
+    /// Counts this connection as unfinished until someone takes it over.
+    _slot: OwnedSemaphorePermit,
 }
 
 #[derive(Debug, Error)]
@@ -173,6 +185,8 @@ impl Session {
             internal_rx,
             address_waiters: HashMap::new(),
             pending_pierce: HashMap::new(),
+            answers: Arc::new(Semaphore::new(config.max_pending_peers)),
+            file_answers: Arc::new(Semaphore::new(config.max_pending_peers)),
         };
         tokio::spawn(actor.run());
 
@@ -349,6 +363,10 @@ struct Actor {
     internal_rx: mpsc::UnboundedReceiver<ServerRequest>,
     address_waiters: HashMap<String, Vec<oneshot::Sender<Option<SocketAddr>>>>,
     pending_pierce: HashMap<u32, oneshot::Sender<Pierce>>,
+    /// Limits connections opened for peers. Transfers have a limit of their
+    /// own, so search results don't hold them up.
+    answers: Arc<Semaphore>,
+    file_answers: Arc<Semaphore>,
 }
 
 impl Actor {
@@ -434,8 +452,18 @@ impl Actor {
     ) {
         let events = self.events.clone();
         let internal = self.internal_tx.clone();
+        let turns = Arc::clone(match kind {
+            ConnectionType::File => &self.file_answers,
+            _ => &self.answers,
+        });
         tokio::spawn(async move {
             let addr = SocketAddr::from((ip, u16::try_from(port).unwrap_or(0)));
+            let turn = tokio::time::timeout(ANSWER_TURN_TIMEOUT, turns.acquire_owned()).await;
+            let Ok(Ok(slot)) = turn else {
+                debug!(peer = username, "too busy to connect to a peer that asked");
+                let _ = internal.send(ServerRequest::CantConnectToPeer { token, username });
+                return;
+            };
             match peer::pierce_firewall(addr, token).await {
                 Ok(stream) => {
                     let peer = IncomingPeer {
@@ -444,6 +472,7 @@ impl Actor {
                         token,
                         addr,
                         stream,
+                        _slot: slot,
                     };
                     let _ = events.send(SessionEvent::Peer(peer)).await;
                 }
@@ -491,7 +520,12 @@ impl Actor {
     }
 
     async fn on_handshake(&mut self, handshake: Handshake) {
-        let Handshake { init, stream, addr } = handshake;
+        let Handshake {
+            init,
+            stream,
+            addr,
+            slot,
+        } = handshake;
         match init {
             PeerInit::PierceFirewall { token } => {
                 if let Some(waiter) = self.pending_pierce.remove(&token) {
@@ -516,6 +550,7 @@ impl Actor {
                     token,
                     addr,
                     stream,
+                    _slot: slot,
                 };
                 self.emit(SessionEvent::Peer(peer)).await;
             }
