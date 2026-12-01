@@ -10,6 +10,7 @@ use axum::http::{Request, StatusCode};
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use karma_core::{ClientConfig, SessionConfig};
+use karma_portmap::Mapper;
 use karma_proto::peer::{FileAttributes, FileEntry, PeerMessage, SearchResponse};
 use karma_proto::peer_init::PeerInit;
 use karma_proto::server::code;
@@ -36,6 +37,8 @@ fn config(server: SocketAddr, download_dir: &std::path::Path) -> DaemonConfig {
             max_pending_peers: karma_core::session::DEFAULT_MAX_PENDING_PEERS,
         },
         client: ClientConfig::default(),
+        port_mapping: false,
+        mapper: Mapper::nowhere(),
         download_dir: download_dir.to_owned(),
         share_dirs: Vec::new(),
         config_path: None,
@@ -652,6 +655,25 @@ async fn settings_are_checked_saved_and_applied() {
         added[0]["directory"],
         new_dl.join("Album").to_str().unwrap()
     );
+
+    // Turning port mapping on is saved as well.
+    assert_eq!(settings["port_mapping"], false);
+    assert!(
+        saved.network.port_mapping,
+        "on unless the file says otherwise"
+    );
+    for enabled in [true, false] {
+        let (_, settings) = authed(
+            &router,
+            "PUT",
+            "/api/v1/settings",
+            Some(json!({"port_mapping": enabled})),
+        )
+        .await;
+        assert_eq!(settings["port_mapping"], enabled);
+        let saved = karma_config::Config::load(&config_path).unwrap();
+        assert_eq!(saved.network.port_mapping, enabled);
+    }
 
     // Only what was sent changes.
     let (_, settings) = authed(

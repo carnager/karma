@@ -497,6 +497,40 @@ export interface components {
         NewSearch: {
             query: string;
         };
+        /** @enum {string} */
+        PortFailure: "no_router" | "refused" | "taken" | "other";
+        /** @description Whether the router forwards our port. */
+        PortMapping: {
+            /** @enum {string} */
+            state: "disabled";
+        } | {
+            /** @enum {string} */
+            state: "pending";
+        } | {
+            /** @description Somebody had set up the forward already; it's left as it is. */
+            existing: boolean;
+            method: components["schemas"]["PortMethod"];
+            /**
+             * Format: int32
+             * @description Port peers connect to; may differ from the one we listen on.
+             */
+            port: number;
+            /**
+             * @description False if there's something else in between, like a second router
+             *     or a VPN, so peers can't reach us anyway.
+             */
+            reachable: boolean;
+            /** @enum {string} */
+            state: "open";
+        } | {
+            /** @description For people. */
+            detail: string;
+            reason: components["schemas"]["PortFailure"];
+            /** @enum {string} */
+            state: "closed";
+        };
+        /** @enum {string} */
+        PortMethod: "upnp" | "nat_pmp";
         /** @description Downloads removed by a bulk delete. */
         Removed: {
             ids: number[];
@@ -544,6 +578,8 @@ export interface components {
         Settings: {
             /** @description Absolute path new downloads go to (in a subfolder per remote folder). */
             download_directory: string;
+            /** @description Whether to have the router forward our port. */
+            port_mapping: boolean;
             /** @description Absolute paths of shared folders. */
             share_directories: string[];
             /** @description Whether anything is shared. */
@@ -555,6 +591,7 @@ export interface components {
          */
         SettingsUpdate: {
             download_directory?: string | null;
+            port_mapping?: boolean | null;
             share_directories?: string[] | null;
         };
         /** @description What we share, and whether the shared folders are being scanned. */
@@ -601,6 +638,8 @@ export interface components {
              * @description Port peers connect to, while connected.
              */
             listen_port?: number | null;
+            /** @description Whether the router lets peers through to us. */
+            port_mapping: components["schemas"]["PortMapping"];
             /** @description The Soulseek server, `host:port`. */
             server: string;
             /** Format: int64 */

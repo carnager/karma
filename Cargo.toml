@@ -12,6 +12,7 @@ rust-version = "1.91"
 karma-api = { path = "crates/karma-api" }
 karma-config = { path = "crates/karma-config" }
 karma-core = { path = "crates/karma-core" }
+karma-portmap = { path = "crates/karma-portmap" }
 karma-proto = { path = "crates/karma-proto" }
 karma-shares = { path = "crates/karma-shares" }
 karma-store = { path = "crates/karma-store" }

@@ -1,5 +1,7 @@
 //! The daemon's state and its connection to the Soulseek network.
 
+mod ports;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,6 +16,7 @@ use karma_core::{
     Client, ClientConfig, ClientEvent, DownloadRequest, DownloadState, DownloadUpdate,
     RequestError, SessionConfig,
 };
+use karma_portmap::Mapper;
 use karma_proto::server::ServerResponse;
 use karma_shares::{MetadataCache, NoCache, ShareIndex};
 use karma_store::{ShareCache, Store, StoreError};
@@ -22,6 +25,7 @@ use tokio::sync::{Notify, broadcast, mpsc};
 use tracing::{info, warn};
 
 use crate::{convert, settings};
+use ports::Ports;
 
 /// First pause before reconnecting; doubles up to [`MAX_RETRY_DELAY`].
 const FIRST_RETRY_DELAY: Duration = Duration::from_secs(5);
@@ -34,6 +38,9 @@ const EVENT_BUFFER: usize = 4096;
 pub struct DaemonConfig {
     pub session: SessionConfig,
     pub client: ClientConfig,
+    /// Whether to have the router forward our port, and how to reach it.
+    pub port_mapping: bool,
+    pub mapper: Mapper,
     /// Downloads go to a subfolder of this, named after the remote folder.
     pub download_dir: PathBuf,
     /// Folders to share once sharing exists.
@@ -119,6 +126,7 @@ pub struct Daemon {
     connection: Mutex<(api::Connection, Option<u16>)>,
     /// Whether we're part of the network that carries searches.
     findable: AtomicBool,
+    ports: Ports,
     searches: Mutex<BTreeMap<u32, SearchEntry>>,
     events: broadcast::Sender<api::Event>,
     started: Instant,
@@ -160,6 +168,7 @@ impl Daemon {
             shares: config.share_dirs.clone(),
         };
         Arc::new(Self {
+            ports: Ports::new(config.port_mapping),
             config,
             paths: Mutex::new(paths),
             shares: Mutex::new(Shares {
@@ -184,6 +193,7 @@ impl Daemon {
     pub fn spawn(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         self.rescan.notify_one();
         tokio::spawn(Arc::clone(self).scan_shares());
+        tokio::spawn(Arc::clone(self).forward_port());
         tokio::spawn(Arc::clone(self).run())
     }
 
@@ -201,6 +211,7 @@ impl Daemon {
             connection,
             listen_port,
             findable: self.findable.load(Ordering::Relaxed),
+            port_mapping: self.ports.state(),
             uptime_secs: self.started.elapsed().as_secs(),
         }
     }
@@ -397,6 +408,7 @@ impl Daemon {
                 .map(|d| d.display().to_string())
                 .collect(),
             sharing_active: !paths.shares.is_empty(),
+            port_mapping: self.ports.is_enabled(),
         }
     }
 
@@ -428,6 +440,9 @@ impl Daemon {
             if let Some(dirs) = &shares {
                 karma_config::edit::set_share_directories(config, dirs).map_err(saved)?;
             }
+            if let Some(enabled) = update.port_mapping {
+                karma_config::edit::set_port_mapping(config, enabled).map_err(saved)?;
+            }
         }
         {
             let mut paths = lock(&self.paths);
@@ -440,6 +455,9 @@ impl Daemon {
                 }
                 paths.shares = dirs;
             }
+        }
+        if let Some(enabled) = update.port_mapping {
+            self.set_port_mapping(enabled);
         }
         let settings = self.settings();
         self.publish(api::Event::Settings(settings.clone()));
@@ -688,6 +706,7 @@ impl Daemon {
                     let shares = Arc::clone(&lock(&self.shares).index);
                     let _ = client.set_shares(shares);
                     self.set_connection(api::Connection::Connected, Some(port));
+                    self.listening(port, info.own_ip);
                     self.restore_downloads(&client);
                     let ended = self.pump(events).await;
                     *lock(&self.client) = None;

@@ -150,12 +150,16 @@ impl DownloadsConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkConfig {
-    /// Port other peers connect to. Forward it in your router.
+    /// Port other peers connect to. Opened in the router, if it
+    /// lets us, or to be forwarded there by hand.
     #[serde(default = "default_listen_port")]
     pub listen_port: u16,
     /// Open peer connections; beyond this, idle ones are closed.
     #[serde(default = "default_max_peer_connections")]
     pub max_peer_connections: usize,
+    /// Whether to have the router forward the port.
+    #[serde(default = "default_port_mapping")]
+    pub port_mapping: bool,
 }
 
 impl Default for NetworkConfig {
@@ -163,8 +167,13 @@ impl Default for NetworkConfig {
         Self {
             listen_port: default_listen_port(),
             max_peer_connections: default_max_peer_connections(),
+            port_mapping: default_port_mapping(),
         }
     }
+}
+
+fn default_port_mapping() -> bool {
+    true
 }
 
 fn default_max_peer_connections() -> usize {
@@ -294,6 +303,13 @@ pub mod edit {
                 array.set_trailing(",\n");
             }
             table(doc, "shares")["directories"] = value(array);
+        })
+    }
+
+    /// Sets `[network] port_mapping`.
+    pub fn set_port_mapping(config: &Path, enabled: bool) -> Result<(), ConfigError> {
+        update(config, |doc| {
+            table(doc, "network")["port_mapping"] = value(enabled);
         })
     }
 

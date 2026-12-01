@@ -10,6 +10,7 @@ rust-version.workspace = true
 karma-api.workspace = true
 karma-config.workspace = true
 karma-core.workspace = true
+karma-portmap.workspace = true
 karma-proto.workspace = true
 karma-shares.workspace = true
 karma-store.workspace = true

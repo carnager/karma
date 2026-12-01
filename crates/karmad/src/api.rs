@@ -11,8 +11,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use karma_api::{
     ApiError, Connection, DirListing, Download, DownloadState, Event, File, Folder, NewDownloads,
-    NewSearch, Removed, Search, SearchResult, SearchResults, Settings, SettingsUpdate, ShareStatus,
-    Shares, Status, Upload, UploadState, UserInfo,
+    NewSearch, PortFailure, PortMapping, PortMethod, Removed, Search, SearchResult, SearchResults,
+    Settings, SettingsUpdate, ShareStatus, Shares, Status, Upload, UploadState, UserInfo,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -122,6 +122,9 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
         SettingsUpdate,
         DirListing,
         ShareStatus,
+        PortMapping,
+        PortMethod,
+        PortFailure,
         ApiError
     )),
     modifiers(&BearerAuth),

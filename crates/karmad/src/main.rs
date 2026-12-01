@@ -9,10 +9,12 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use karma_config::Config;
 use karma_core::{ClientConfig, SessionConfig};
+use karma_portmap::Mapper;
 use karma_store::Store;
 use karmad::{Daemon, DaemonConfig, api, open_files, token};
 use tracing::info;
@@ -116,6 +118,8 @@ async fn run() -> Result<(), String> {
                 upload_slots: config.shares.upload_slots,
                 ..ClientConfig::default()
             },
+            port_mapping: config.network.port_mapping,
+            mapper: Mapper::network(),
             download_dir: config.downloads.directory().map_err(|e| e.to_string())?,
             share_dirs: config.shares.directories().map_err(|e| e.to_string())?,
             config_path: Some(config_path.clone()),
@@ -132,10 +136,11 @@ async fn run() -> Result<(), String> {
         config.api.listen
     );
     daemon.spawn();
-    axum::serve(listener, karmad::app(daemon, &token))
+    axum::serve(listener, karmad::app(Arc::clone(&daemon), &token))
         .with_graceful_shutdown(shutdown_signal())
         .await
         .map_err(|e| e.to_string())?;
+    daemon.close_port().await;
     info!("stopped");
     Ok(())
 }

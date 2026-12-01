@@ -13,6 +13,7 @@ crates/
                 connections (direct and firewalled), listener, and the client
                 (one connection per peer, searches, resumable downloads).
   karma-config  The TOML config file.
+  karma-portmap Asking the router to forward a port: UPnP IGD, NAT-PMP.
   karma-shares  Share index: scanning shared folders, audio attributes (lofty).
   karma-store   Persistent state in SQLite: download queue, audio metadata cache.
   karma-api     Types of the daemon's HTTP/WebSocket API, shared with clients.
@@ -84,14 +85,14 @@ is public.
 
 | Route | |
 |---|---|
-| `GET /status` | account, connection state, listen port, whether searches reach us |
+| `GET /status` | account, connection state, listen port, whether searches reach us, whether the router lets peers in |
 | `POST /connect` | reconnect now (e.g. after the account was used elsewhere) |
 | `GET/POST /searches`, `GET/DELETE /searches/{id}` | searches and their results |
 | `GET/POST /downloads`, `DELETE /downloads/{id}` | the download queue |
 | `DELETE /downloads?state=finished` | forget finished (or `completed`, `failed`, `cancelled`) downloads |
 | `POST /downloads/{id}/retry` | start a failed or cancelled download again |
 | `GET /users/{name}/info`, `/picture`, `/shares` | ask a user about themselves, browse their files |
-| `GET/PUT /settings` | download and shared folders; saved to the config file |
+| `GET/PUT /settings` | download and shared folders, port mapping; saved to the config file |
 | `GET /directories?path=` | subfolders on the daemon's machine, for picking folders remotely |
 | `GET /shares`, `POST /shares/rescan` | what's shared, scan progress, rescan after adding files |
 | `GET /uploads`, `DELETE /uploads/{id}`, `DELETE /uploads` | files others download from us; cancel, clear finished |
@@ -157,7 +158,7 @@ scripts that generate usernames; use one fixed account.
    limits~~
 5. ~~`karmad` with REST + WebSocket events + OpenAPI, web UI (Search, Transfers, Browse)~~
 6. Sharing: ~~index and browsing, uploads, answering searches (distributed
-   network, as a leaf)~~, UPnP/NAT-PMP
+   network, as a leaf), UPnP/NAT-PMP~~
 7. Chat, rooms, browse, wishlists
 8. Native client on `karma-client`
 

@@ -547,6 +547,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "karma-portmap"
+version = "0.1.0"
+dependencies = [
+ "socket2",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "karma-proto"
 version = "0.1.0"
 dependencies = [
@@ -599,6 +609,7 @@ dependencies = [
  "karma-api",
  "karma-config",
  "karma-core",
+ "karma-portmap",
  "karma-proto",
  "karma-shares",
  "karma-store",

@@ -14,6 +14,56 @@
   const settings = $derived(karma.settings);
   const connection = $derived(connectionView(karma.status, karma.socket));
 
+  /** How peers get through the router, in words. */
+  const portText = $derived.by(() => {
+    const mapping = karma.status?.port_mapping;
+    const port = karma.status?.listen_port;
+    if (!mapping || !port) return null;
+    switch (mapping.state) {
+      case "pending":
+        return { dot: "bg-warn animate-pulse", title: "Asking the router to open the port…", hint: null };
+      case "disabled":
+        return {
+          dot: "bg-muted",
+          title: `Port ${port} isn't opened automatically`,
+          hint: `Forward TCP port ${port} to this machine in your router, or others behind one can't reach you.`,
+        };
+      case "open":
+        if (!mapping.reachable) {
+          return {
+            dot: "bg-warn",
+            title: `The router forwards port ${mapping.port}, but something else is in between`,
+            hint: "A second router, your provider's network or a VPN. Others behind a router may not reach you.",
+          };
+        }
+        return {
+          dot: "bg-ok",
+          title: mapping.existing
+            ? `Port ${mapping.port} is forwarded in your router`
+            : `Port ${mapping.port} was opened in your router`,
+          hint: mapping.existing
+            ? "The forward was there already; Karma leaves it as it is."
+            : `Over ${mapping.method === "upnp" ? "UPnP" : "NAT-PMP"}. Karma closes it again when it quits.`,
+        };
+      case "closed":
+        return {
+          dot: "bg-err",
+          title:
+            mapping.reason === "refused"
+              ? "Your router doesn't let this machine open ports"
+              : mapping.reason === "taken"
+                ? `Port ${port} and those after it are taken in your router`
+                : mapping.reason === "no_router"
+                  ? "No router that can open ports answered"
+                  : `The router didn't open the port: ${mapping.detail}`,
+          hint:
+            mapping.reason === "refused"
+              ? `Allow it for this machine in the router (FRITZ!Box: "Selbstständige Portfreigaben erlauben"), or forward TCP port ${port} by hand.`
+              : `Forward TCP port ${port} to this machine in your router if you haven't. Others behind one may not reach you otherwise.`,
+        };
+    }
+  });
+
   const themes: [Theme, string, IconName][] = [
     ["system", "System", "monitor"],
     ["light", "Light", "sun"],
@@ -106,6 +156,31 @@
           </button>
         {/if}
       </div>
+      {#if portText}
+        <div class="mt-3 flex flex-wrap items-start gap-3 rounded-md bg-surface-2/60 px-3 py-2.5 text-[13px]">
+          <span class="mt-1.5 size-2 shrink-0 rounded-full {portText.dot}"></span>
+          <div class="min-w-48 flex-1">
+            <p>{portText.title}</p>
+            {#if portText.hint}<p class="mt-0.5 text-[12px] text-muted">{portText.hint}</p>{/if}
+          </div>
+          {#if settings}
+            <label class="ml-5 flex shrink-0 cursor-pointer sm:ml-0 items-center gap-2 text-[12px] text-muted">
+              <input
+                type="checkbox"
+                class="accent-[var(--accent)]"
+                disabled={saving}
+                checked={settings.port_mapping}
+                onchange={(e) =>
+                  save(
+                    { port_mapping: e.currentTarget.checked },
+                    e.currentTarget.checked ? "Asking the router to open the port" : "Port opening turned off",
+                  )}
+              />
+              Open automatically
+            </label>
+          {/if}
+        </div>
+      {/if}
       {#if connection.detail}<p class="mt-2 text-[13px] text-err">{connection.detail}</p>{/if}
       <dl class="mt-3 grid grid-cols-2 gap-x-4 gap-y-3 text-[13px] sm:grid-cols-4">
         {#each [["Account", status.username], ["Server", status.server], ["Listening on", status.listen_port ? `port ${status.listen_port}` : "–"], ["karmad", status.version]] as [name, value] (name)}

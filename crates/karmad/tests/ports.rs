@@ -1,0 +1,148 @@
+//! Having a (fake) router forward our port.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use karma_core::{ClientConfig, SessionConfig};
+use karma_portmap::Mapper;
+use karma_proto::server::code;
+use karma_proto::types::Secret;
+use karma_proto::wire::Reader;
+use karma_store::Store;
+use karma_testkit::{FakeServer, TIMEOUT};
+use karmad::{Daemon, DaemonConfig};
+use serde_json::json;
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+
+/// A NAT-PMP gateway that forwards port 4000. Reports the lease of every
+/// request.
+async fn gateway() -> (SocketAddr, mpsc::UnboundedReceiver<u32>) {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut buf = [0; 64];
+        loop {
+            let (_, from) = socket.recv_from(&mut buf).await.unwrap();
+            let answer = if buf[1] == 0 {
+                vec![0, 128, 0, 0, 0, 0, 0, 1, 127, 0, 0, 1]
+            } else {
+                let lease = u32::from_be_bytes(buf[8..12].try_into().unwrap());
+                tx.send(lease).unwrap();
+                let mut answer = vec![0, 130, 0, 0, 0, 0, 0, 1, buf[4], buf[5], 15, 160];
+                answer.extend_from_slice(&lease.to_be_bytes());
+                answer
+            };
+            socket.send_to(&answer, from).await.unwrap();
+        }
+    });
+    (addr, rx)
+}
+
+fn config(server: SocketAddr, gateway: Option<SocketAddr>) -> DaemonConfig {
+    DaemonConfig {
+        session: SessionConfig {
+            server: server.to_string(),
+            username: "tester".into(),
+            password: Secret::new("pw"),
+            listen_port: 0,
+            login_timeout: TIMEOUT,
+            max_pending_peers: karma_core::session::DEFAULT_MAX_PENDING_PEERS,
+        },
+        client: ClientConfig::default(),
+        port_mapping: true,
+        mapper: Mapper {
+            gateway,
+            ..Mapper::nowhere()
+        },
+        download_dir: std::env::temp_dir(),
+        share_dirs: Vec::new(),
+        config_path: None,
+        cache_path: None,
+    }
+}
+
+async fn wait_for(daemon: &Daemon, state: &str) -> serde_json::Value {
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let status = serde_json::to_value(daemon.status().port_mapping).unwrap();
+            if status["state"] == state {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("port never {state}: {:?}", daemon.status()))
+}
+
+fn port_mapping(enabled: bool) -> karma_api::SettingsUpdate {
+    karma_api::SettingsUpdate {
+        port_mapping: Some(enabled),
+        ..karma_api::SettingsUpdate::default()
+    }
+}
+
+async fn announced(server: &mut FakeServer) -> u32 {
+    Reader::new(&server.expect(code::SET_WAIT_PORT).await)
+        .u32()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn opens_announces_and_closes_the_port() {
+    let mut server = FakeServer::start().await;
+    let (gateway, mut leases) = gateway().await;
+    let daemon = Daemon::new(
+        config(server.addr, Some(gateway)),
+        Store::open_in_memory().unwrap(),
+    );
+    daemon.spawn();
+    let state = wait_for(&daemon, "open").await;
+    assert_eq!(
+        state,
+        // The server sees us at a loopback address: nothing can reach that.
+        json!({"state": "open", "method": "nat_pmp", "port": 4000, "existing": false,
+               "reachable": false})
+    );
+    assert_eq!(leases.recv().await, Some(3600));
+    // Peers are told the router's port instead of ours.
+    let ours = u32::from(daemon.status().listen_port.unwrap());
+    loop {
+        match announced(&mut server).await {
+            4000 => break,
+            port => assert_eq!(port, ours),
+        }
+    }
+
+    // Turned off, the router takes it back.
+    let off = port_mapping(false);
+    assert!(!daemon.update_settings(&off).unwrap().port_mapping);
+    wait_for(&daemon, "disabled").await;
+    assert_eq!(leases.recv().await, Some(0));
+    assert_eq!(announced(&mut server).await, ours);
+
+    // And on again, until we quit.
+    daemon.update_settings(&port_mapping(true)).unwrap();
+    wait_for(&daemon, "open").await;
+    assert_eq!(leases.recv().await, Some(3600));
+    daemon.close_port().await;
+    assert_eq!(leases.try_recv(), Ok(0), "quit before taking it back");
+}
+
+#[tokio::test]
+async fn tells_why_it_is_closed() {
+    let server = FakeServer::start().await;
+    let daemon = Daemon::new(config(server.addr, None), Store::open_in_memory().unwrap());
+    assert_eq!(
+        daemon.status().port_mapping,
+        karma_api::PortMapping::Pending
+    );
+    daemon.spawn();
+    let state = wait_for(&daemon, "closed").await;
+    assert_eq!(state["reason"], "no_router");
+    // Nothing to take back, nothing to wait for.
+    let quick = tokio::time::timeout(Duration::from_millis(500), daemon.close_port()).await;
+    assert!(quick.is_ok());
+}

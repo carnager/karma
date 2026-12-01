@@ -26,6 +26,8 @@ pub struct Status {
     /// Whether searches reach us, so others can find our shares. It can take
     /// a few minutes after connecting.
     pub findable: bool,
+    /// Whether the router lets peers through to us.
+    pub port_mapping: PortMapping,
     pub uptime_secs: u64,
 }
 
@@ -44,6 +46,51 @@ pub enum Connection {
     /// Someone logged in with the same account elsewhere. The daemon doesn't
     /// fight over the account; `POST /connect` takes it back.
     LoggedInElsewhere,
+}
+
+/// Whether the router forwards our port.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PortMapping {
+    /// Turned off; the port may be forwarded by hand.
+    Disabled,
+    /// Not asked yet, or waiting for the answer.
+    Pending,
+    Open {
+        method: PortMethod,
+        /// Port peers connect to; may differ from the one we listen on.
+        port: u16,
+        /// Somebody had set up the forward already; it's left as it is.
+        existing: bool,
+        /// False if there's something else in between, like a second router
+        /// or a VPN, so peers can't reach us anyway.
+        reachable: bool,
+    },
+    /// The router didn't do it; asked again every few minutes.
+    Closed {
+        reason: PortFailure,
+        /// For people.
+        detail: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PortMethod {
+    Upnp,
+    NatPmp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PortFailure {
+    /// No router that can open ports answered.
+    NoRouter,
+    /// The router doesn't let us open ports.
+    Refused,
+    /// The port, and others tried, are used by someone else.
+    Taken,
+    Other,
 }
 
 /// Start a search.
@@ -252,6 +299,8 @@ pub struct Settings {
     pub share_directories: Vec<String>,
     /// Whether anything is shared.
     pub sharing_active: bool,
+    /// Whether to have the router forward our port.
+    pub port_mapping: bool,
 }
 
 /// A change to the settings; fields left out stay as they are. Paths must
@@ -260,6 +309,7 @@ pub struct Settings {
 pub struct SettingsUpdate {
     pub download_directory: Option<String>,
     pub share_directories: Option<Vec<String>>,
+    pub port_mapping: Option<bool>,
 }
 
 /// What we share, and whether the shared folders are being scanned.

@@ -17,9 +17,13 @@ password = "your-password"
 # server = "server.slsknet.org:2242"
 
 [network]
-# Port other peers connect to. Forward it (TCP) in your router, or peers
-# behind a firewall can't reach you. If it's taken, a free port is used.
+# Port other peers connect to. If it's taken, a free port is used. Peers
+# behind a router can only reach you if yours forwards this port (TCP).
 # listen_port = 2234
+
+# Whether to ask the router to forward the port (UPnP or NAT-PMP). Forwards
+# set up by hand are left alone. Turn it off to do it yourself.
+# port_mapping = true
 
 # Open peer connections at most. Searches open thousands; beyond this limit
 # the least recently used idle ones are closed.
