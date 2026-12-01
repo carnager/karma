@@ -111,6 +111,10 @@ karmad serves the UI at `http://127.0.0.1:5030`. `karmad token --url` prints
 a link that logs the browser in; the token stays in the browser's local
 storage.
 
+Search results that several users offer as the exact same audio files show
+once, with a choice of source. Keys: `/` search, `j`/`k` move through results,
+`Enter` show files, `d` download.
+
 ```sh
 cd web && npm install && npm run build   # before building karmad for release
 cargo build --release -p karmad          # embeds web/dist
