@@ -9,6 +9,8 @@ use tokio::fs::{self, File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 use tokio::net::TcpStream;
 
+use super::limiter::Limiter;
+
 /// How long the uploader may go without sending data.
 pub const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -65,6 +67,49 @@ pub fn safe_folder_name(remote_path: &str) -> Option<String> {
     }
 }
 
+/// Where a remote file's folder is put below the download directory: under
+/// its own name, or with everything above it up to and including `root`, if
+/// it's in there.
+#[must_use]
+pub fn local_folder(remote_path: &str, root: Option<&str>) -> PathBuf {
+    let folder = remote_path
+        .rfind(['\\', '/'])
+        .map_or("", |end| &remote_path[..end]);
+    let inside = root.filter(|root| {
+        folder
+            .strip_prefix(*root)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['\\', '/']))
+    });
+    let parts: Vec<String> = folder
+        .split(['\\', '/'])
+        .map(|part| part.replace('\0', ""))
+        .collect();
+    let mut keep = match inside {
+        Some(root) => parts.len() + 1 - root.split(['\\', '/']).count(),
+        None => 1,
+    };
+    // "CD1" says little on its own, and every album has one.
+    if keep == 1 && parts.len() > 1 && parts.last().is_some_and(|last| is_disc(last)) {
+        keep = 2;
+    }
+    parts[parts.len() - keep.min(parts.len())..]
+        .iter()
+        // Share root prefixes like `@@abcde` mean nothing locally.
+        .filter(|part| !matches!(part.trim(), "" | "." | "..") && !part.starts_with("@@"))
+        .collect()
+}
+
+/// "CD1", "Disc 2" or "02".
+fn is_disc(folder: &str) -> bool {
+    let folder = folder.trim().to_lowercase();
+    let number = ["disque", "disc", "disk", "cd"]
+        .iter()
+        .find_map(|word| folder.strip_prefix(word))
+        .unwrap_or(&folder)
+        .trim_start_matches([' ', '.', '_', '-']);
+    (1..=2).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// The in-progress name for `final_path`. Every source has its own, so
 /// nothing is ever put together from two users' files.
 #[must_use]
@@ -108,11 +153,12 @@ pub fn is_local_failure(reason: &str) -> bool {
 /// `progress` is called with the total bytes on disk now and then. Returns
 /// the path the file ended up at, which differs from `final_path` if that
 /// name was already taken.
-pub async fn receive(
+pub(super) async fn receive(
     mut stream: TcpStream,
     part: &Path,
     final_path: &Path,
     size: u64,
+    limiter: &Limiter,
     mut progress: impl FnMut(u64),
 ) -> Result<PathBuf, ReceiveError> {
     use ReceiveError::{Local, Remote};
@@ -139,7 +185,8 @@ pub async fn receive(
     let mut buf = vec![0; CHUNK];
     let mut last_report = Instant::now();
     while done < size {
-        let want = usize::try_from(size - done).map_or(CHUNK, |left| left.min(CHUNK));
+        let piece = limiter.piece(CHUNK);
+        let want = usize::try_from(size - done).map_or(piece, |left| left.min(piece));
         let n = tokio::time::timeout(STALL_TIMEOUT, stream.read(&mut buf[..want]))
             .await
             .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "transfer stalled")))
@@ -157,6 +204,7 @@ pub async fn receive(
             progress(done);
             last_report = Instant::now();
         }
+        limiter.moved(n).await;
     }
     out.flush().await.map_err(Local)?;
     file.sync_all().await.map_err(Local)?;
@@ -218,6 +266,38 @@ mod tests {
         assert_eq!(safe_folder_name("@@abcde\\01.flac"), None);
         assert_eq!(safe_folder_name("01.flac"), None);
         assert_eq!(safe_folder_name("x\\..\\01.flac"), None);
+    }
+
+    #[test]
+    fn local_folders() {
+        for (path, root, folder) in [
+            ("@@x\\Music\\Artist\\Album\\1.flac", None, "Album"),
+            ("@@x\\1.flac", None, ""),
+            ("1.flac", None, ""),
+            ("M\\Album\\CD1\\1.flac", None, "Album/CD1"),
+            ("M\\Album\\Disc 02\\1.flac", None, "Album/Disc 02"),
+            ("@@x\\CD1\\1.flac", None, "CD1"),
+            ("M\\1989\\1.flac", None, "1989"),
+            // With everything from a root on.
+            (
+                "M\\Artist\\Album\\CD1\\1.flac",
+                Some("M\\Artist"),
+                "Artist/Album/CD1",
+            ),
+            ("M\\Artist\\1.flac", Some("M\\Artist"), "Artist"),
+            ("M\\Artist\\1.flac", Some("M\\Art"), "Artist"),
+            ("@@x\\A\\1.flac", Some("@@x"), "A"),
+            // Nothing escapes.
+            ("M\\..\\1.flac", Some("M"), "M"),
+            ("M\\..\\..\\1.flac", None, ""),
+            ("M/../x/1.flac", Some("M"), "M/x"),
+        ] {
+            assert_eq!(
+                local_folder(path, root),
+                Path::new(folder),
+                "{path} {root:?}"
+            );
+        }
     }
 
     #[test]

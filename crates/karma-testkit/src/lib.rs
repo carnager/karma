@@ -155,6 +155,54 @@ impl FakeServer {
         self.send(w.finish());
     }
 
+    /// Lets us into a room.
+    pub fn send_joined_room(&self, room: &str, users: &[&str]) {
+        let mut w = Writer::frame_u32(code::JOIN_ROOM);
+        w.string(room);
+        w.list(users, |w, user| {
+            w.string(user);
+        });
+        w.list(users, |w, _| {
+            w.u32(2);
+        });
+        w.list(users, |w, _| UserStats::default().write(w));
+        w.list(users, |w, _| {
+            w.u32(0);
+        });
+        w.list(users, |w, _| {
+            w.string("DE");
+        });
+        self.send(w.finish());
+    }
+
+    pub fn send_room_message(&self, room: &str, username: &str, text: &str) {
+        let mut w = Writer::frame_u32(code::SAY_CHATROOM);
+        w.string(room).string(username).string(text);
+        self.send(w.finish());
+    }
+
+    pub fn send_user_left_room(&self, room: &str, username: &str) {
+        let mut w = Writer::frame_u32(code::USER_LEFT_ROOM);
+        w.string(room).string(username);
+        self.send(w.finish());
+    }
+
+    /// Lists public rooms with how many users they have.
+    pub fn send_room_list(&self, rooms: &[(&str, u32)]) {
+        let mut w = Writer::frame_u32(code::ROOM_LIST);
+        w.list(rooms, |w, (name, _)| {
+            w.string(name);
+        });
+        w.list(rooms, |w, (_, users)| {
+            w.u32(*users);
+        });
+        // No private rooms of any kind.
+        for _ in 0..5 {
+            w.u32(0);
+        }
+        self.send(w.finish());
+    }
+
     pub fn send_wishlist_interval(&self, seconds: u32) {
         let mut w = Writer::frame_u32(code::WISHLIST_INTERVAL);
         w.u32(seconds);

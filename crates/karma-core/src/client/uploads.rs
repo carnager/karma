@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::io::SeekFrom;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use karma_proto::peer::{PeerMessage, TransferDirection, UserInfo};
@@ -17,6 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::task::AbortHandle;
 use tracing::debug;
 
+use super::limiter::Limiter;
 use super::{Actor, ClientEvent, Internal, NOT_SHARED};
 use crate::Session;
 
@@ -138,6 +140,9 @@ impl Actor {
     }
 
     async fn enqueue_upload(&mut self, username: &str, path: &str) -> Result<(), String> {
+        if self.people.blocked.contains(username) {
+            return Err(NOT_SHARED.to_owned());
+        }
         let Some(file) = self.shares.resolve(path) else {
             return Err(NOT_SHARED.to_owned());
         };
@@ -175,35 +180,65 @@ impl Actor {
 
     pub(super) fn on_place_in_queue_request(&mut self, username: &str, path: String) {
         let place = self
-            .uploads
-            .list
-            .values()
-            .filter(|u| u.state == UploadState::Queued)
-            .position(|u| u.username == username && u.path == path);
+            .upload_queue()
+            .position(|(_, u)| u.username == username && u.path == path);
         if let Some(place) = place {
             let place = u32::try_from(place + 1).unwrap_or(u32::MAX);
             self.send_to(username, PeerMessage::PlaceInQueueResponse { path, place });
         }
     }
 
-    /// Our user info, with real slot numbers.
-    pub(super) fn user_info(&self) -> UserInfo {
-        let active = self.active_uploads();
-        let queued = self
+    /// Waiting uploads in the order they get their turn: preferred users'
+    /// first, then the oldest.
+    fn upload_queue(&self) -> impl Iterator<Item = (UploadId, &Upload)> {
+        let part = |preferred: bool| {
+            self.uploads
+                .list
+                .iter()
+                .map(|(id, u)| (*id, u))
+                .filter(move |(_, u)| {
+                    u.state == UploadState::Queued
+                        && self.people.preferred.contains(&u.username) == preferred
+                })
+        };
+        part(true).chain(part(false))
+    }
+
+    /// Cancels what blocked users get from us.
+    pub(super) async fn cancel_blocked_uploads(&mut self) {
+        let blocked: Vec<UploadId> = self
             .uploads
             .list
-            .values()
-            .filter(|u| u.state == UploadState::Queued)
-            .count();
+            .iter()
+            .filter(|(_, u)| !u.state.is_finished() && self.people.blocked.contains(&u.username))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in blocked {
+            self.cancel_upload(id).await;
+        }
+    }
+
+    /// Our user info, with real slot numbers.
+    pub(super) fn user_info(&self) -> UserInfo {
+        let (slot_free, queue_length) = self.availability();
         UserInfo {
-            description: String::new(),
-            picture: None,
+            description: self.profile.description.clone(),
+            picture: self.profile.picture.as_deref().cloned(),
             upload_slots: u32::try_from(self.config.upload_slots).unwrap_or(u32::MAX),
-            queue_length: u32::try_from(queued).unwrap_or(u32::MAX),
-            slot_free: active < self.config.upload_slots,
+            queue_length,
+            slot_free,
             // Nobody may upload files to us.
             upload_permission: Some(0),
         }
+    }
+
+    /// Whether a slot is free, and how many uploads are waiting.
+    pub(super) fn availability(&self) -> (bool, u32) {
+        let queued = self.upload_queue().count();
+        (
+            self.active_uploads() < self.config.upload_slots,
+            u32::try_from(queued).unwrap_or(u32::MAX),
+        )
     }
 
     fn active_uploads(&self) -> usize {
@@ -214,8 +249,8 @@ impl Actor {
             .count()
     }
 
-    /// Offers queued files while slots are free: oldest first, one upload
-    /// per user at a time, so nobody takes every slot.
+    /// Offers queued files while slots are free, one upload per user at a
+    /// time, so nobody takes every slot.
     pub(super) async fn start_uploads(&mut self) {
         let mut free = self
             .config
@@ -230,13 +265,9 @@ impl Actor {
                 .map(|u| u.username.as_str())
                 .collect();
             let next = self
-                .uploads
-                .list
-                .iter()
-                .find(|(_, u)| {
-                    u.state == UploadState::Queued && !busy.contains(&u.username.as_str())
-                })
-                .map(|(id, _)| *id);
+                .upload_queue()
+                .find(|(_, u)| !busy.contains(&u.username.as_str()))
+                .map(|(id, _)| id);
             let Some(id) = next else {
                 return;
             };
@@ -315,13 +346,16 @@ impl Actor {
         upload.state = UploadState::Transferring { bytes: 0, size };
         let session = self.session.clone();
         let internal = self.internal_tx.clone();
+        let limiters = Arc::clone(&self.limiters);
         let (username, local) = (upload.username.clone(), upload.local.clone());
         let task = tokio::spawn(async move {
             let started = Instant::now();
             let progress = |bytes| {
                 let _ = internal.send(Internal::UploadProgress { id, bytes });
             };
-            let result = send_file(&session, &username, token, &local, size, progress).await;
+            let limiter = &limiters.up;
+            let result =
+                send_file(&session, &username, token, &local, size, limiter, progress).await;
             let result = result.map(|sent| {
                 let secs = started.elapsed().as_secs_f64().max(0.001);
                 #[allow(
@@ -445,6 +479,7 @@ async fn send_file(
     token: u32,
     local: &PathBuf,
     size: u64,
+    limiter: &Limiter,
     mut progress: impl FnMut(u64),
 ) -> Result<u64, String> {
     let mut stream = session
@@ -470,7 +505,8 @@ async fn send_file(
     let mut buf = vec![0; CHUNK];
     let mut last_report = Instant::now();
     while done < size {
-        let want = usize::try_from(size - done).map_or(CHUNK, |left| left.min(CHUNK));
+        let piece = limiter.piece(CHUNK);
+        let want = usize::try_from(size - done).map_or(piece, |left| left.min(piece));
         let n = file.read(&mut buf[..want]).await.map_err(io)?;
         if n == 0 {
             return Err("the file got shorter while sending".to_owned());
@@ -484,6 +520,7 @@ async fn send_file(
             progress(done);
             last_report = Instant::now();
         }
+        limiter.moved(n).await;
     }
     stream.flush().await.map_err(io)?;
     progress(done);

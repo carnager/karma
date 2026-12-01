@@ -6,10 +6,12 @@
 
 mod messages;
 mod sources;
+mod users;
 mod wishes;
 
 pub use messages::{StoredConversation, StoredMessage};
 pub use sources::StoredSource;
+pub use users::StoredUser;
 pub use wishes::{StoredWish, StoredWishResult};
 
 use std::path::{Path, PathBuf};
@@ -92,6 +94,14 @@ const MIGRATIONS: &[&str] = &[
         tried_at     INTEGER,
         PRIMARY KEY (download_id, username, path)
     ) WITHOUT ROWID;",
+    "CREATE TABLE users (
+        username  TEXT PRIMARY KEY,
+        buddy     INTEGER NOT NULL,
+        blocked   INTEGER NOT NULL,
+        preferred INTEGER NOT NULL,
+        note      TEXT NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE rooms (name TEXT PRIMARY KEY) WITHOUT ROWID;",
 ];
 
 #[derive(Debug, Error)]

@@ -41,6 +41,19 @@ fn config(server: SocketAddr, download_dir: &std::path::Path) -> DaemonConfig {
         mapper: Mapper::nowhere(),
         switch_sources: true,
         patience: karmad::Patience::default(),
+        options: karmad::Options {
+            max_active_downloads: 50,
+            upload_slots: 2,
+            download_limit: 0,
+            upload_limit: 0,
+            listen_port: 0,
+            description: String::new(),
+        },
+        picture_path: None,
+        share_watch: karmad::ShareWatch {
+            live: false,
+            ..karmad::ShareWatch::default()
+        },
         download_dir: download_dir.to_owned(),
         share_dirs: Vec::new(),
         config_path: None,
@@ -1241,4 +1254,336 @@ async fn sizes_have_to_match_the_files() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn options_are_checked_saved_and_applied() {
+    let server = FakeServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    std::fs::write(&config_path, karma_config::EXAMPLE).unwrap();
+    let mut config = config(server.addr, dir.path());
+    config.config_path = Some(config_path.clone());
+    let daemon = Daemon::new(config, Store::open_in_memory().unwrap());
+    daemon.spawn();
+    wait_for(&daemon, "connected").await;
+    let router = api::router(daemon.clone(), TOKEN);
+    let put = async |body: Value| authed(&router, "PUT", "/api/v1/settings", Some(body)).await;
+
+    for bad in [
+        json!({"max_active_downloads": 0}),
+        json!({"upload_slots": 101}),
+        json!({"listen_port": 80}),
+        json!({"description": "x".repeat(5000)}),
+    ] {
+        assert!(put(bad.clone()).await.0.is_client_error(), "{bad}");
+    }
+    let (status, settings) = put(json!({
+        "max_active_downloads": 7, "upload_slots": 3, "upload_limit": 250,
+        "description": "  hi\r\nthere  ",
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(settings["max_active_downloads"], 7);
+    assert_eq!(settings["upload_limit"], 250);
+    assert_eq!(settings["description"], "hi\nthere");
+    let saved = karma_config::Config::load(&config_path).unwrap();
+    assert_eq!(saved.downloads.max_active, 7);
+    assert_eq!(saved.shares.upload_slots, 3);
+    assert_eq!(saved.network.upload_limit, 250);
+    assert_eq!(saved.network.download_limit, 0);
+    assert_eq!(saved.profile.description, "hi\nthere");
+    // What didn't change isn't written.
+    let text = std::fs::read_to_string(&config_path).unwrap();
+    assert!(!text.contains("\ndownload_limit"), "{text}");
+    assert!(!text.contains("\nlisten_port"), "{text}");
+}
+
+#[tokio::test]
+async fn another_port_connects_anew() {
+    // Two servers' worth of connections, one after the other.
+    let first = FakeServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::new(
+        config(first.addr, dir.path()),
+        Store::open_in_memory().unwrap(),
+    );
+    daemon.spawn();
+    wait_for(&daemon, "connected").await;
+    let before = daemon.status().listen_port.unwrap();
+    let free = closed_port().await.port();
+    let update = karma_api::SettingsUpdate {
+        listen_port: Some(free),
+        ..karma_api::SettingsUpdate::default()
+    };
+    daemon.update_settings(&update).unwrap();
+    // The fake server takes only one connection; that we tried again is
+    // what counts.
+    tokio::time::timeout(TIMEOUT, async {
+        while daemon.status().listen_port == Some(before) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("still on the old port");
+}
+
+#[tokio::test]
+async fn own_picture() {
+    let h = connected().await;
+    let uri = "/api/v1/profile/picture";
+    assert_eq!(
+        authed(&h.router, "GET", uri, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let put = async |body: Vec<u8>| {
+        let request = Request::builder()
+            .method("PUT")
+            .uri(uri)
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .body(Body::from(body))
+            .unwrap();
+        h.router.clone().oneshot(request).await.unwrap().status()
+    };
+    let mut png = vec![0x89, b'P', b'N', b'G'];
+    assert_eq!(put(b"<svg>".to_vec()).await, StatusCode::BAD_REQUEST);
+    assert_eq!(put(png.clone()).await, StatusCode::NO_CONTENT);
+    let (_, settings) = authed(&h.router, "GET", "/api/v1/settings", None).await;
+    assert_eq!(settings["has_picture"], true);
+    let response = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.headers()["content-type"], "image/png");
+    png.resize(600 * 1024, 0);
+    assert_eq!(put(png).await, StatusCode::BAD_REQUEST);
+    authed(&h.router, "DELETE", uri, None).await;
+    let (_, settings) = authed(&h.router, "GET", "/api/v1/settings", None).await;
+    assert_eq!(settings["has_picture"], false);
+}
+
+#[tokio::test]
+async fn whole_trees_keep_their_folders() {
+    let h = connected().await;
+    let (_, added) = authed(
+        &h.router,
+        "POST",
+        "/api/v1/downloads",
+        Some(json!({
+            "username": "alice",
+            "files": ["@@x\\Music\\Artist\\Album\\CD1\\1.flac", "@@x\\Music\\Artist\\info.txt"],
+            "root": "@@x\\Music\\Artist",
+        })),
+    )
+    .await;
+    let ends = |i: usize, end: &str| {
+        let dir = added[i]["directory"].as_str().unwrap().to_owned();
+        assert!(dir.ends_with(end), "{dir}");
+    };
+    ends(0, "/Artist/Album/CD1");
+    ends(1, "/Artist");
+}
+
+#[tokio::test]
+async fn buddies_and_blocked_users() {
+    let mut h = connected().await;
+    let put = async |h: &Harness, name: &str, body: Value| {
+        let uri = format!("/api/v1/users/{name}");
+        authed(&h.router, "PUT", &uri, Some(body)).await
+    };
+    let (status, user) = put(&h, "bob", json!({"buddy": true, "note": " nice "})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(user["note"], "nice");
+    assert_eq!(user["presence"], Value::Null);
+    let payload = h.server.expect(code::WATCH_USER).await;
+    assert_eq!(Reader::new(&payload).string().unwrap(), "bob");
+    h.server.send_watch_user("bob", Some(UserStatus::Online));
+    let list = poll(&h.router, "/api/v1/users", |b| b[0]["presence"] == "online").await;
+    assert_eq!(list[0]["files"], 0);
+    h.server.send_user_status("bob", UserStatus::Away);
+    poll(&h.router, "/api/v1/users", |b| b[0]["presence"] == "away").await;
+
+    // Nobody hears from blocked users, but the server may forget their
+    // messages.
+    put(&h, "mallory", json!({"blocked": true})).await;
+    h.server.send_message(1, 1, "mallory", "grr");
+    h.server.expect(code::MESSAGE_ACKED).await;
+    let (_, list) = authed(&h.router, "GET", "/api/v1/conversations", None).await;
+    assert_eq!(list, json!([]));
+    let (_, search) = authed(
+        &h.router,
+        "POST",
+        "/api/v1/searches",
+        Some(json!({"query": "song"})),
+    )
+    .await;
+    let (token, _) = searched(&mut h.server, code::FILE_SEARCH).await;
+    let _m = deliver(&h, "mallory", token, SONG).await;
+    let _b = deliver(&h, "bob", token, SONG).await;
+    let uri = format!("/api/v1/searches/{}", search["id"]);
+    let found = poll(&h.router, &uri, |b| b["search"]["responses"] == 1).await;
+    assert_eq!(found["results"][0]["username"], "bob");
+
+    // Forgotten once there's nothing to keep.
+    put(&h, "bob", json!({"buddy": false, "note": ""})).await;
+    put(&h, "mallory", json!({"blocked": false})).await;
+    let (_, list) = authed(&h.router, "GET", "/api/v1/users", None).await;
+    assert_eq!(list, json!([]));
+    let (status, _) = put(&h, "tester", json!({"buddy": true})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn chat_rooms() {
+    let mut h = connected().await;
+    let uri = "/api/v1/rooms/joined/indie%20%2F%20rock";
+    let name = "indie / rock";
+    assert_eq!(
+        authed(&h.router, "GET", uri, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (status, room) = authed(&h.router, "PUT", uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(room["joined"], false);
+    let say = json!({"text": "hello\nall"});
+    let (status, _) = authed(&h.router, "POST", uri, Some(say.clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT, "not let in yet");
+    let payload = h.server.expect(code::JOIN_ROOM).await;
+    assert_eq!(Reader::new(&payload).string().unwrap(), name);
+    h.server.send_joined_room(name, &["tester", "bob"]);
+    poll(&h.router, uri, |b| b["room"]["users"] == 2).await;
+
+    let (status, _) = authed(&h.router, "POST", uri, Some(say)).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let payload = h.server.expect(code::SAY_CHATROOM).await;
+    let r = &mut Reader::new(&payload);
+    assert_eq!(r.string().unwrap(), name);
+    assert_eq!(r.string().unwrap(), "hello all");
+
+    authed(
+        &h.router,
+        "PUT",
+        "/api/v1/users/mallory",
+        Some(json!({"blocked": true})),
+    )
+    .await;
+    // Our own comes back, and doesn't count as unread.
+    h.server.send_room_message(name, "tester", "hello all");
+    h.server.send_room_message(name, "mallory", "tester!!");
+    h.server.send_room_message(name, "bob", "hi Tester");
+    h.server.send_room_message("elsewhere", "bob", "x");
+    let body = poll(&h.router, uri, |b| b["room"]["unread"] == 1).await;
+    assert_eq!(body["room"]["mentioned"], true);
+    let texts: Vec<_> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["text"].clone())
+        .collect();
+    assert_eq!(texts, ["hello all", "hi Tester"]);
+    authed(&h.router, "POST", &format!("{uri}/read"), None).await;
+    h.server.send_user_left_room(name, "bob");
+    let body = poll(&h.router, uri, |b| b["users"] == json!(["tester"])).await;
+    assert_eq!(body["room"]["unread"], 0);
+
+    h.server.send_room_list(&[("small", 3), ("big", 300)]);
+    let list = poll(&h.router, "/api/v1/rooms/public", |b| b != &json!([])).await;
+    assert_eq!(list[0], json!({"name": "big", "users": 300}));
+
+    assert_eq!(
+        authed(&h.router, "DELETE", uri, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    h.server.expect(code::LEAVE_ROOM).await;
+    let (_, rooms) = authed(&h.router, "GET", "/api/v1/rooms", None).await;
+    assert_eq!(rooms, json!([]));
+    for bad in ["%20", "a%20%20b", "%C3%BC", "waytoolongforaroomnameyes"] {
+        let uri = format!("/api/v1/rooms/joined/{bad}");
+        let (status, _) = authed(&h.router, "PUT", &uri, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn goes_back_into_rooms_and_to_buddies() {
+    let mut server = FakeServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    store.add_room("indie").unwrap();
+    let mut bob = store.user("bob").unwrap();
+    bob.buddy = true;
+    store.save_user(&bob).unwrap();
+    let daemon = Daemon::new(config(server.addr, dir.path()), store);
+    daemon.spawn();
+    let payload = server.expect(code::JOIN_ROOM).await;
+    assert_eq!(Reader::new(&payload).string().unwrap(), "indie");
+    let payload = server.expect(code::WATCH_USER).await;
+    assert_eq!(Reader::new(&payload).string().unwrap(), "bob");
+}
+
+#[tokio::test]
+async fn new_files_are_shared_by_themselves() {
+    let server = FakeServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let music = dir.path().join("Music");
+    std::fs::create_dir(&music).unwrap();
+    std::fs::write(music.join("a.mp3"), "a").unwrap();
+    let mut config = config(server.addr, dir.path());
+    config.share_dirs = vec![music.clone()];
+    config.share_watch = karmad::ShareWatch {
+        live: true,
+        quiet: Duration::from_millis(200),
+        longest: Duration::from_secs(2),
+        every: None,
+    };
+    let daemon = Daemon::new(config, Store::open_in_memory().unwrap());
+    daemon.spawn();
+    let files = async |want: u32| {
+        let reached = tokio::time::timeout(TIMEOUT, async {
+            while daemon.share_status().files != want || daemon.share_status().scanning {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(reached.is_ok(), "never {want}: {:?}", daemon.share_status());
+    };
+    files(1).await;
+    // Until it's watched.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let album = music.join("Artist/Album");
+    std::fs::create_dir_all(&album).unwrap();
+    std::fs::write(album.join("b.mp3"), "b").unwrap();
+    std::fs::write(album.join("c.mp3.1a2b3c4d.part"), "c").unwrap();
+    files(2).await;
+    // Inside a folder that's new itself.
+    std::fs::write(album.join("d.mp3"), "d").unwrap();
+    files(3).await;
+    std::fs::remove_dir_all(music.join("Artist")).unwrap();
+    files(1).await;
+    // Scanning doesn't cause another scan.
+    let scanned = daemon.share_status().scanned_at;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(daemon.share_status().scanned_at, scanned);
+    // Folders added later are watched too.
+    let more = dir.path().join("More");
+    std::fs::create_dir(&more).unwrap();
+    let update = karma_api::SettingsUpdate {
+        share_directories: Some(vec![
+            music.to_string_lossy().into_owned(),
+            more.to_string_lossy().into_owned(),
+        ]),
+        ..karma_api::SettingsUpdate::default()
+    };
+    daemon.update_settings(&update).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    std::fs::write(more.join("e.mp3"), "e").unwrap();
+    files(2).await;
 }

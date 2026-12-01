@@ -100,10 +100,13 @@ is public.
 | `GET /downloads/{id}/sources`, `POST /downloads/switch` | who else has the very same file; get it from them |
 | `POST /downloads/{id}/retry` | start a failed or cancelled download again |
 | `GET /users/{name}/info`, `/picture`, `/shares` | ask a user about themselves, browse their files |
-| `GET/PUT /settings` | download and shared folders, port mapping; saved to the config file |
+| `GET/PUT /settings` | folders, limits, port, profile text and more; saved to the config file |
 | `GET /directories?path=` | subfolders on the daemon's machine, for picking folders remotely |
 | `GET /shares`, `POST /shares/rescan` | what's shared, scan progress, rescan after adding files |
 | `GET /uploads`, `DELETE /uploads/{id}`, `DELETE /uploads` | files others download from us; cancel, clear finished |
+| `GET /users`, `PUT /users/{name}` | buddies, blocked users, upload priority, notes |
+| `GET/PUT/DELETE /profile/picture` | our picture; the text is a setting |
+| `GET /rooms`, `/rooms/public`, `GET/PUT/POST/DELETE /rooms/joined/{name}`, `POST …/read` | chat rooms |
 | `GET /conversations`, `GET/POST/DELETE /conversations/{name}`, `POST …/read` | private messages |
 | `GET/POST /wishes`, `GET/DELETE /wishes/{id}`, `POST /wishes/{id}/seen` | the wishlist: searches repeated in the background |
 | `GET /events` | WebSocket of JSON events: status, downloads, search results, messages, wishes |
@@ -169,7 +172,7 @@ scripts that generate usernames; use one fixed account.
 5. ~~`karmad` with REST + WebSocket events + OpenAPI, web UI (Search, Transfers, Browse)~~
 6. Sharing: ~~index and browsing, uploads, answering searches (distributed
    network, as a leaf), UPnP/NAT-PMP~~
-7. ~~Private messages, wishlist~~, chat rooms
+7. ~~Private messages, wishlist, chat rooms, buddies~~
 8. Native client on `karma-client`
 
 ## License

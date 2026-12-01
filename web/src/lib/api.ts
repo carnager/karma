@@ -85,6 +85,20 @@ export async function requestImage(path: string): Promise<Blob> {
   return response.blob();
 }
 
+export async function putBytes(path: string, body: Blob): Promise<void> {
+  const response = await fetch(`/api/v1${path}`, {
+    method: "PUT",
+    headers: token ? { authorization: `Bearer ${token}` } : {},
+    body,
+  });
+  if (response.ok) return;
+  const error = (await response.json().catch(() => null)) as { error?: string } | null;
+  throw new ApiError(
+    response.status,
+    error?.error ?? (response.status === 413 ? "that file is too big" : response.statusText),
+  );
+}
+
 export function eventsUrl(): string {
   const scheme = location.protocol === "https:" ? "wss" : "ws";
   return `${scheme}://${location.host}/api/v1/events?token=${encodeURIComponent(token ?? "")}`;

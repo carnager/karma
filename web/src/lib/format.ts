@@ -46,6 +46,11 @@ const LETTERS: Record<string, string> = {
   ı: "i",
 };
 
+/** A color of a name's own. */
+export function nameHue(name: string): number {
+  return [...name].reduce((h, c) => (h * 31 + (c.codePointAt(0) ?? 0)) % 360, 7);
+}
+
 /** Seconds left, roughly: "12 s", "3 min", "1 h 20 min". */
 export function eta(seconds: number): string {
   if (seconds < 60) return `${Math.max(1, Math.round(seconds))} s`;

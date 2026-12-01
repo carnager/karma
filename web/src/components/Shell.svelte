@@ -19,11 +19,14 @@
   const tabs: { id: string; label: string; icon: IconName; href: string }[] = [
     { id: "search", label: "Search", icon: "search", href: "#/search" },
     { id: "wishlist", label: "Wishlist", icon: "star", href: "#/wishlist" },
-    { id: "messages", label: "Messages", icon: "message", href: "#/messages" },
+    { id: "messages", label: "Chat", icon: "message", href: "#/messages" },
     { id: "transfers", label: "Transfers", icon: "transfers", href: "#/transfers" },
     { id: "browse", label: "Browse", icon: "browse", href: "#/browse" },
     { id: "settings", label: "Settings", icon: "settings", href: "#/settings" },
   ];
+
+  /** The tab a view belongs to. */
+  const current = $derived(view === "rooms" ? "messages" : view);
 
   const badges: Record<string, number> = $derived({
     transfers: active,
@@ -58,10 +61,10 @@
         <a
           href={tab.href}
           class="flex h-9 items-center gap-3 rounded-lg px-2.5 text-[14px] font-medium transition-colors
-            {view === tab.id ? 'bg-fg/8 text-fg' : 'text-muted hover:bg-fg/5 hover:text-fg'}"
-          aria-current={view === tab.id ? "page" : undefined}
+            {current === tab.id ? 'bg-fg/8 text-fg' : 'text-muted hover:bg-fg/5 hover:text-fg'}"
+          aria-current={current === tab.id ? "page" : undefined}
         >
-          <Icon name={tab.icon} size={17} class={view === tab.id ? "text-accent" : ""} />
+          <Icon name={tab.icon} size={17} class={current === tab.id ? "text-accent" : ""} />
           {tab.label}
           {#if badges[tab.id]}
             <span class="badge ml-auto bg-accent text-accent-fg">{badges[tab.id]}</span>
@@ -166,8 +169,8 @@
       <a
         href={tab.href}
         class="relative flex h-14 flex-1 flex-col items-center justify-center gap-1 text-[10px] font-medium
-          {view === tab.id ? 'text-accent' : 'text-muted'}"
-        aria-current={view === tab.id ? "page" : undefined}
+          {current === tab.id ? 'text-accent' : 'text-muted'}"
+        aria-current={current === tab.id ? "page" : undefined}
       >
         <Icon name={tab.icon} size={20} />
         {tab.label}

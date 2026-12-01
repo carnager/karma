@@ -12,9 +12,10 @@ use axum::{Json, Router};
 use karma_api::{
     ApiError, Connection, Conversation, DirListing, Download, DownloadState, Event, File, Folder,
     Message as PrivateMessage, NewDownloads, NewMessage, NewSearch, NewWish, PortFailure,
-    PortMapping, PortMethod, Removed, Search, SearchResult, SearchResults, Settings,
-    SettingsUpdate, ShareStatus, Shares, Source, Status, SwitchDownloads, Upload, UploadState,
-    UserInfo, Wish, WishResult, WishResults,
+    PortMapping, PortMethod, Presence, Removed, Room, RoomDetails, RoomInfo, RoomMessage, Search,
+    SearchResult, SearchResults, Settings, SettingsUpdate, ShareStatus, Shares, Source, Status,
+    SwitchDownloads, Upload, UploadState, User, UserInfo, UserUpdate, Wish, WishResult,
+    WishResults,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -54,6 +55,21 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
         .route("/downloads/switch", post(switch_downloads))
         .route("/uploads", get(list_uploads).delete(clear_uploads))
         .route("/uploads/{id}", axum::routing::delete(remove_upload))
+        .route("/users", get(known_users))
+        .route("/users/{username}", axum::routing::put(update_user))
+        .route(
+            "/profile/picture",
+            get(profile_picture)
+                .put(set_profile_picture)
+                .delete(remove_profile_picture),
+        )
+        .route("/rooms", get(rooms))
+        .route("/rooms/public", get(public_rooms))
+        .route(
+            "/rooms/joined/{name}",
+            get(room).put(join_room).post(say).delete(leave_room),
+        )
+        .route("/rooms/joined/{name}/read", post(room_read))
         .route("/users/{username}/info", get(user_info))
         .route("/users/{username}/picture", get(user_picture))
         .route("/users/{username}/shares", get(user_shares))
@@ -125,6 +141,18 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
         wish_results,
         wish_seen,
         remove_wish,
+        known_users,
+        update_user,
+        profile_picture,
+        set_profile_picture,
+        remove_profile_picture,
+        rooms,
+        public_rooms,
+        room,
+        join_room,
+        say,
+        leave_room,
+        room_read,
         events
     ),
     components(schemas(
@@ -154,6 +182,13 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
         PortFailure,
         Source,
         SwitchDownloads,
+        User,
+        UserUpdate,
+        Presence,
+        Room,
+        RoomInfo,
+        RoomMessage,
+        RoomDetails,
         PrivateMessage,
         Conversation,
         NewMessage,
@@ -680,6 +715,178 @@ async fn remove_wish(
     Path(id): Path<i64>,
 ) -> Result<StatusCode, DaemonError> {
     state.daemon.remove_wish(id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Buddies, and others we keep something about.
+#[utoipa::path(
+    get,
+    path = "/api/v1/users",
+    responses((status = 200, body = [User]))
+)]
+async fn known_users(State(state): State<AppState>) -> Json<Vec<User>> {
+    Json(state.daemon.known_users())
+}
+
+/// Change what we keep about a user: buddy, blocked, preferred, a note.
+#[utoipa::path(
+    put,
+    path = "/api/v1/users/{username}",
+    params(("username" = String, Path)),
+    request_body = UserUpdate,
+    responses((status = 200, body = User), (status = 400, body = ApiError))
+)]
+async fn update_user(
+    State(state): State<AppState>,
+    Path(username): Path<String>,
+    Json(update): Json<UserUpdate>,
+) -> Result<Json<User>, DaemonError> {
+    state.daemon.update_user(&username, &update).map(Json)
+}
+
+/// Our own picture.
+#[utoipa::path(
+    get,
+    path = "/api/v1/profile/picture",
+    responses((status = 200, description = "the image", content_type = "image/*"), (status = 404, body = ApiError))
+)]
+async fn profile_picture(State(state): State<AppState>) -> Result<Response, DaemonError> {
+    let picture = state
+        .daemon
+        .profile_picture()
+        .ok_or(DaemonError::NotFound("picture"))?;
+    let kind = crate::image_type(&picture).unwrap_or("application/octet-stream");
+    Ok((
+        [
+            (header::CONTENT_TYPE, kind),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        picture.as_ref().clone(),
+    )
+        .into_response())
+}
+
+/// Set our picture: a JPEG, PNG, GIF or WebP image of up to 512 KB.
+#[utoipa::path(
+    put,
+    path = "/api/v1/profile/picture",
+    request_body(content = Vec<u8>, content_type = "application/octet-stream"),
+    responses((status = 204), (status = 400, body = ApiError))
+)]
+async fn set_profile_picture(
+    State(state): State<AppState>,
+    picture: axum::body::Bytes,
+) -> Result<StatusCode, DaemonError> {
+    state.daemon.set_profile_picture(Some(picture.to_vec()))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Remove our picture.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/profile/picture",
+    responses((status = 204))
+)]
+async fn remove_profile_picture(State(state): State<AppState>) -> Result<StatusCode, DaemonError> {
+    state.daemon.set_profile_picture(None)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Chat rooms we are in.
+#[utoipa::path(
+    get,
+    path = "/api/v1/rooms",
+    responses((status = 200, body = [Room]))
+)]
+async fn rooms(State(state): State<AppState>) -> Json<Vec<Room>> {
+    Json(state.daemon.rooms())
+}
+
+/// All public rooms, biggest first. If the list is old, a newer one is
+/// asked for, and a `rooms_listed` event tells when it is there.
+#[utoipa::path(
+    get,
+    path = "/api/v1/rooms/public",
+    responses((status = 200, body = [RoomInfo]))
+)]
+async fn public_rooms(State(state): State<AppState>) -> Json<Vec<RoomInfo>> {
+    Json(state.daemon.list_rooms())
+}
+
+/// A room of ours, with its users and messages.
+#[utoipa::path(
+    get,
+    path = "/api/v1/rooms/joined/{name}",
+    params(("name" = String, Path)),
+    responses((status = 200, body = RoomDetails), (status = 404, body = ApiError))
+)]
+async fn room(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<RoomDetails>, DaemonError> {
+    state.daemon.room(&name).map(Json)
+}
+
+/// Enter a room, now and after every reconnect. It is made if it does not
+/// exist.
+#[utoipa::path(
+    put,
+    path = "/api/v1/rooms/joined/{name}",
+    params(("name" = String, Path)),
+    responses((status = 200, body = Room), (status = 400, body = ApiError), (status = 503, description = "not connected", body = ApiError))
+)]
+async fn join_room(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Room>, DaemonError> {
+    state.daemon.join_room(&name).map(Json)
+}
+
+/// Say something in a room. It shows up as an event once the server passes
+/// it on.
+#[utoipa::path(
+    post,
+    path = "/api/v1/rooms/joined/{name}",
+    params(("name" = String, Path)),
+    request_body = NewMessage,
+    responses((status = 202), (status = 400, body = ApiError), (status = 404, body = ApiError), (status = 409, description = "not in the room yet", body = ApiError), (status = 503, description = "not connected", body = ApiError))
+)]
+async fn say(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Json(new): Json<NewMessage>,
+) -> Result<StatusCode, DaemonError> {
+    state.daemon.say(&name, &new.text)?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+/// Leave a room.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/rooms/joined/{name}",
+    params(("name" = String, Path)),
+    responses((status = 204), (status = 404, body = ApiError))
+)]
+async fn leave_room(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, DaemonError> {
+    state.daemon.leave_room(&name)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Mark the messages of a room as read.
+#[utoipa::path(
+    post,
+    path = "/api/v1/rooms/joined/{name}/read",
+    params(("name" = String, Path)),
+    responses((status = 204), (status = 404, body = ApiError))
+)]
+async fn room_read(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, DaemonError> {
+    state.daemon.room_read(&name)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

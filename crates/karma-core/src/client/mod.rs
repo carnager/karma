@@ -7,8 +7,10 @@
 
 pub(crate) mod distributed;
 pub mod download;
+mod limiter;
 pub mod uploads;
 
+pub use limiter::SpeedLimits;
 pub use uploads::{UploadId, UploadState, UploadUpdate};
 
 use std::collections::{HashMap, HashSet};
@@ -34,6 +36,7 @@ use tracing::{debug, warn};
 use crate::peer::IDLE_TIMEOUT;
 use crate::session::{PeerConnectError, SessionClosed, SessionError};
 use crate::{LoginInfo, MessageCodec, ServerError, Session, SessionConfig, SessionEvent};
+use limiter::Limiters;
 
 /// How long the uploader gets to open the file connection after we accepted
 /// its transfer request.
@@ -226,8 +229,37 @@ pub struct Client {
     inner: Arc<Inner>,
 }
 
+/// How many transfers run at once; can be changed at any time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Slots {
+    /// See [`ClientConfig::max_active_downloads`].
+    pub downloads: usize,
+    /// See [`ClientConfig::upload_slots`].
+    pub uploads: usize,
+}
+
+/// Users who get special treatment.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct People {
+    /// They see nothing of our shares and get nothing from us.
+    pub blocked: HashSet<String>,
+    /// Their uploads come first.
+    pub preferred: HashSet<String>,
+    /// The server tells us when they come and go, as
+    /// [`ServerResponse::WatchUser`] and [`ServerResponse::UserStatus`].
+    pub watched: HashSet<String>,
+}
+
+/// What others see about us.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Profile {
+    pub description: String,
+    pub picture: Option<Arc<Vec<u8>>>,
+}
+
 struct Inner {
     session: Session,
+    limiters: Arc<Limiters>,
     commands: mpsc::UnboundedSender<Command>,
     next_download: AtomicU64,
 }
@@ -263,6 +295,9 @@ enum Command {
         id: UploadId,
     },
     ClearUploads,
+    SetSlots(Slots),
+    SetPeople(People),
+    SetProfile(Profile),
 }
 
 /// A request to a peer that didn't work out.
@@ -292,6 +327,7 @@ impl Client {
             username: session.username().to_owned(),
         });
         let distributed = distributed::Distributed::new(internal_tx.clone());
+        let limiters = Arc::new(Limiters::default());
         let actor = Actor {
             config,
             session: session.clone(),
@@ -315,11 +351,15 @@ impl Client {
             listing: Listing::Ready(Arc::new(empty_listing())),
             uploads: uploads::Uploads::default(),
             distributed,
+            limiters: Arc::clone(&limiters),
+            people: People::default(),
+            profile: Profile::default(),
         };
         tokio::spawn(actor.run());
         let client = Self {
             inner: Arc::new(Inner {
                 session,
+                limiters,
                 commands,
                 next_download: AtomicU64::new(1),
             }),
@@ -400,6 +440,27 @@ impl Client {
     /// Forgets completed, failed and cancelled uploads.
     pub fn clear_uploads(&self) -> Result<(), SessionClosed> {
         self.command(Command::ClearUploads)
+    }
+
+    /// Limits the total speed of transfers, running ones too.
+    pub fn set_speed_limits(&self, limits: SpeedLimits) {
+        self.inner.limiters.down.set(limits.down);
+        self.inner.limiters.up.set(limits.up);
+    }
+
+    /// Changes how many transfers run at once. Running ones go on.
+    pub fn set_slots(&self, slots: Slots) -> Result<(), SessionClosed> {
+        self.command(Command::SetSlots(slots))
+    }
+
+    /// Replaces who gets special treatment.
+    pub fn set_people(&self, people: People) -> Result<(), SessionClosed> {
+        self.command(Command::SetPeople(people))
+    }
+
+    /// Replaces what others see about us.
+    pub fn set_profile(&self, profile: Profile) -> Result<(), SessionClosed> {
+        self.command(Command::SetProfile(profile))
     }
 
     /// Replaces what we share: browse requests are answered from it and the
@@ -577,6 +638,9 @@ struct Actor {
     listing: Listing,
     uploads: uploads::Uploads,
     distributed: distributed::Distributed,
+    limiters: Arc<Limiters>,
+    people: People,
+    profile: Profile,
 }
 
 /// Our share listing, compressed once per index for every browse.
@@ -765,6 +829,14 @@ impl Actor {
             }
             Command::CancelUpload { id } => self.cancel_upload(id).await,
             Command::ClearUploads => self.clear_uploads(),
+            Command::SetSlots(slots) => {
+                self.config.max_active_downloads = slots.downloads;
+                self.config.upload_slots = slots.uploads;
+                self.queue_changed = true;
+                self.uploads.changed = true;
+            }
+            Command::SetPeople(people) => self.set_people(people).await,
+            Command::SetProfile(profile) => self.profile = profile,
             Command::Cancel { id } => {
                 let Some(download) = self.downloads.get_mut(&id) else {
                     return;
@@ -815,6 +887,21 @@ impl Actor {
             self.unwatch_unneeded(username);
         }
         self.add_download(id, request).await;
+    }
+
+    async fn set_people(&mut self, people: People) {
+        for username in people.watched.difference(&self.people.watched) {
+            // Asking again makes the server tell their status.
+            let username = username.clone();
+            let _ = self.session.send(ServerRequest::WatchUser { username });
+        }
+        let old = std::mem::replace(&mut self.people, people);
+        for username in old.watched {
+            if !self.people.watched.contains(&username) && !self.watched.contains(&username) {
+                let _ = self.session.send(ServerRequest::UnwatchUser { username });
+            }
+        }
+        self.cancel_blocked_uploads().await;
     }
 
     /// Starts waiting downloads, oldest first, while slots are free.
@@ -1126,6 +1213,10 @@ impl Actor {
                 let info = self.user_info();
                 self.send_to(&username, PeerMessage::UserInfoResponse(info));
             }
+            PeerMessage::SharedFileListRequest if self.people.blocked.contains(&username) => {
+                let nothing = Arc::new(empty_listing());
+                self.send_to(&username, encoded_listing(&nothing));
+            }
             PeerMessage::SharedFileListRequest => match &mut self.listing {
                 Listing::Ready(payload) => {
                     let message = encoded_listing(payload);
@@ -1134,7 +1225,11 @@ impl Actor {
                 Listing::Building { waiting, .. } => waiting.push(username),
             },
             PeerMessage::FolderContentsRequest { token, folder } => {
-                let folders = self.shares.folder_tree(&folder);
+                let folders = if self.people.blocked.contains(&username) {
+                    Vec::new()
+                } else {
+                    self.shares.folder_tree(&folder)
+                };
                 let reply = PeerMessage::FolderContentsResponse {
                     token,
                     folder,
@@ -1211,11 +1306,13 @@ impl Actor {
         download.state = DownloadState::Transferring { bytes: 0, size };
         let (part, final_path) = (download.request.part(), download.request.destination());
         let internal = self.internal_tx.clone();
+        let limiters = Arc::clone(&self.limiters);
         let task = tokio::spawn(async move {
             let progress = |bytes| {
                 let _ = internal.send(Internal::Progress { id, bytes });
             };
-            let result = download::receive(stream, &part, &final_path, size, progress)
+            let limiter = &limiters.down;
+            let result = download::receive(stream, &part, &final_path, size, limiter, progress)
                 .await
                 .map_err(|e| e.to_string());
             let _ = internal.send(Internal::Finished { id, result });
@@ -1287,6 +1384,9 @@ impl Actor {
         if !pending && self.watched.remove(&username) {
             self.offline.remove(&username);
             self.came_online.remove(&username);
+            if self.people.watched.contains(&username) {
+                return;
+            }
             let _ = self.session.send(ServerRequest::UnwatchUser { username });
         }
     }

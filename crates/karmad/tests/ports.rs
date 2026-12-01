@@ -58,6 +58,19 @@ fn config(server: SocketAddr, gateway: Option<SocketAddr>) -> DaemonConfig {
         },
         switch_sources: true,
         patience: karmad::Patience::default(),
+        options: karmad::Options {
+            max_active_downloads: 50,
+            upload_slots: 2,
+            download_limit: 0,
+            upload_limit: 0,
+            listen_port: 0,
+            description: String::new(),
+        },
+        picture_path: None,
+        share_watch: karmad::ShareWatch {
+            live: false,
+            ..karmad::ShareWatch::default()
+        },
         download_dir: std::env::temp_dir(),
         share_dirs: Vec::new(),
         config_path: None,

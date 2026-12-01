@@ -331,7 +331,10 @@ impl Actor {
 
     /// Looks for shared files matching someone's search.
     pub(super) fn match_search(&mut self, search: DistributedSearch) {
-        if self.shares.file_count() == 0 || search.username == self.session.username() {
+        if self.shares.file_count() == 0
+            || search.username == self.session.username()
+            || self.people.blocked.contains(&search.username)
+        {
             return;
         }
         let job = MatchJob {
@@ -363,14 +366,14 @@ impl Actor {
             files = files.len(),
             "answering a search"
         );
-        let info = self.user_info();
+        let (slot_free, queue_length) = self.availability();
         let response = SearchResponse {
             username: self.session.username().to_owned(),
             token: search.token,
             files,
-            slot_free: info.slot_free,
+            slot_free,
             upload_speed: self.uploads.speed,
-            queue_length: info.queue_length,
+            queue_length,
             private_files: Vec::new(),
         };
         self.send_to(&search.username, PeerMessage::FileSearchResponse(response));

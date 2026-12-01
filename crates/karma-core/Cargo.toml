@@ -18,6 +18,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 karma-config.workspace = true
 karma-store.workspace = true
 karma-testkit.workspace = true

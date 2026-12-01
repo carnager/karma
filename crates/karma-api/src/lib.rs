@@ -157,6 +157,10 @@ pub struct NewDownloads {
     /// results; helps finding other sources.
     #[serde(default)]
     pub sizes: Vec<u64>,
+    /// A remote folder: the files keep their folders from here on. Without
+    /// it, only the one they're in.
+    #[serde(default)]
+    pub root: Option<String>,
 }
 
 /// Get downloads from someone else.
@@ -330,6 +334,10 @@ pub struct Removed {
 /// Settings that can be changed while the daemon runs. They are saved to
 /// the config file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "they are independent settings"
+)]
 pub struct Settings {
     /// Absolute path new downloads go to (in a subfolder per remote folder).
     pub download_directory: String,
@@ -342,6 +350,19 @@ pub struct Settings {
     /// Whether downloads are moved to someone else who has the very same
     /// file if their source keeps us waiting.
     pub switch_sources: bool,
+    /// Downloads requested at once.
+    pub max_active_downloads: u32,
+    /// Uploads running at once.
+    pub upload_slots: u32,
+    /// Total speeds in KB/s; 0 for no limit.
+    pub download_limit: u32,
+    pub upload_limit: u32,
+    /// Port peers connect to. Changing it connects anew.
+    pub listen_port: u16,
+    /// What others read about us.
+    pub description: String,
+    /// Whether we have a picture (`/profile/picture`).
+    pub has_picture: bool,
 }
 
 /// A change to the settings; fields left out stay as they are. Paths must
@@ -352,6 +373,82 @@ pub struct SettingsUpdate {
     pub share_directories: Option<Vec<String>>,
     pub port_mapping: Option<bool>,
     pub switch_sources: Option<bool>,
+    pub max_active_downloads: Option<u32>,
+    pub upload_slots: Option<u32>,
+    pub download_limit: Option<u32>,
+    pub upload_limit: Option<u32>,
+    pub listen_port: Option<u16>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Presence {
+    Offline,
+    Away,
+    Online,
+}
+
+/// A user we keep something about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct User {
+    pub username: String,
+    /// Listed, and watched for coming and going.
+    pub buddy: bool,
+    /// Sees nothing of our shares, gets nothing, and isn't heard.
+    pub blocked: bool,
+    /// Their uploads come first.
+    pub preferred: bool,
+    pub note: String,
+    /// Known of buddies, while connected.
+    pub presence: Option<Presence>,
+    pub files: Option<u32>,
+    pub upload_speed: Option<u32>,
+}
+
+/// A change to what we keep about a user; fields left out stay as they are.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct UserUpdate {
+    pub buddy: Option<bool>,
+    pub blocked: Option<bool>,
+    pub preferred: Option<bool>,
+    pub note: Option<String>,
+}
+
+/// A public chat room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RoomInfo {
+    pub name: String,
+    pub users: u32,
+}
+
+/// A chat room we're in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Room {
+    pub name: String,
+    /// False until the server let us in, and while disconnected.
+    pub joined: bool,
+    pub users: u32,
+    pub unread: u32,
+    /// Whether someone unread said our name.
+    pub mentioned: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RoomMessage {
+    pub id: u64,
+    pub username: String,
+    pub text: String,
+    /// Unix time in seconds.
+    pub at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RoomDetails {
+    pub room: Room,
+    pub users: Vec<String>,
+    /// Since karmad started, oldest first.
+    pub messages: Vec<RoomMessage>,
 }
 
 /// What we share, and whether the shared folders are being scanned.
@@ -492,6 +589,27 @@ pub enum Event {
     WishRemoved {
         id: i64,
     },
+    /// What we keep or know about a user changed. Gone if it's nothing.
+    User(User),
+    /// A room of ours was joined, read, or changed otherwise.
+    Room(Room),
+    RoomLeft {
+        room: String,
+    },
+    RoomMessage {
+        room: String,
+        message: RoomMessage,
+        /// Whether it says our name.
+        mentioned: bool,
+    },
+    /// Someone entered or left a room of ours.
+    RoomUser {
+        room: String,
+        username: String,
+        joined: bool,
+    },
+    /// There's a new list of public rooms.
+    RoomsListed,
     /// This socket fell behind and `missed` events were dropped: reload the
     /// lists over HTTP.
     Lagged {

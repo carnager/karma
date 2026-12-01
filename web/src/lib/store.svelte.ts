@@ -2,7 +2,9 @@
 // WebSocket of events.
 
 import { SvelteMap } from "svelte/reactivity";
-import { ApiError, configure, eventsUrl, loadToken, request, requestImage, saveToken } from "./api";
+import { ApiError, configure, eventsUrl, loadToken, putBytes, request, requestImage, saveToken } from "./api";
+import { desktop } from "./desktop.svelte";
+import { basename, folderName, isActive } from "./format";
 import type {
   Conversation,
   DirListing,
@@ -11,6 +13,10 @@ import type {
   File,
   Message,
   Removed,
+  Room,
+  RoomDetails,
+  RoomInfo,
+  RoomMessage,
   Search,
   SearchResult,
   SearchResults,
@@ -20,7 +26,9 @@ import type {
   Shares,
   Status,
   Upload,
+  User,
   UserInfo,
+  UserUpdate,
   Wish,
   WishResult,
   WishResults,
@@ -69,10 +77,24 @@ class Karma {
   threads = new SvelteMap<string, Message[]>();
   /** The conversation on screen. */
   reading = $state<string | null>(null);
+  /** Chat rooms we're in. */
+  rooms = new SvelteMap<string, Room>();
+  /** Users and messages of rooms that have been opened. */
+  roomDetails = new SvelteMap<string, { users: string[]; messages: RoomMessage[] }>();
+  /** Public rooms, biggest first. */
+  publicRooms = $state.raw<RoomInfo[]>([]);
+  /** The room on screen. */
+  inRoom = $state<string | null>(null);
+  /** Buddies, blocked users and others we keep something about. */
+  users = new SvelteMap<string, User>();
   wishes = new SvelteMap<number, Wish>();
   /** Results of wishes that have been opened. */
   wishResults = new SvelteMap<number, WishResult[]>();
-  unread = $derived(sum([...this.conversations.values()].map((c) => c.unread)));
+  /** Messages to us not read: private ones, and rooms that said our name. */
+  unread = $derived(
+    sum([...this.conversations.values()].map((c) => c.unread)) +
+      [...this.rooms.values()].filter((r) => r.mentioned).length,
+  );
   /** Wishes with results not looked at. */
   freshWishes = $derived([...this.wishes.values()].filter((w) => w.fresh > 0).length);
   /** A short message shown at the bottom of the screen. */
@@ -134,7 +156,7 @@ class Karma {
 
   async refresh(): Promise<void> {
     try {
-      const [status, downloads, searches, settings, shares, uploads, conversations, wishes] = await Promise.all([
+      const [status, downloads, searches, settings, shares, uploads, conversations, wishes, rooms, users] = await Promise.all([
         request<Status>("GET", "/status"),
         request<Download[]>("GET", "/downloads"),
         request<Search[]>("GET", "/searches"),
@@ -143,7 +165,14 @@ class Karma {
         request<Upload[]>("GET", "/uploads"),
         request<Conversation[]>("GET", "/conversations"),
         request<Wish[]>("GET", "/wishes"),
+        request<Room[]>("GET", "/rooms"),
+        request<User[]>("GET", "/users"),
       ]);
+      this.rooms.clear();
+      for (const r of rooms) this.rooms.set(r.name, r);
+      this.roomDetails.clear();
+      this.users.clear();
+      for (const u of users) this.users.set(u.username, u);
       this.conversations.clear();
       for (const c of conversations) this.conversations.set(c.username, c);
       this.wishes.clear();
@@ -219,7 +248,11 @@ class Karma {
       case "download": {
         const { type: _, ...download } = event;
         this.#trackRate(download);
+        const before = this.downloads.get(download.id);
         this.downloads.set(download.id, download);
+        if (before && before.state.state !== "completed" && download.state.state === "completed") {
+          this.#onCompleted(download);
+        }
         break;
       }
       case "upload": {
@@ -266,12 +299,43 @@ class Karma {
         const { type: _, ...wish } = event;
         const before = this.wishes.get(wish.id);
         this.wishes.set(wish.id, wish);
-        if (before && wish.fresh > before.fresh) this.#reloadWishSoon(wish.id);
+        if (before && wish.fresh > before.fresh) {
+          this.#reloadWishSoon(wish.id);
+          if (before.fresh === 0) {
+            desktop.show("Found something", wish.query, `#/wishlist/${wish.id}`, `wish-${wish.id}`);
+          }
+        }
         break;
       }
       case "wish_removed":
         this.wishes.delete(event.id);
         this.wishResults.delete(event.id);
+        break;
+      case "user": {
+        const { type: _, ...user } = event;
+        this.#takeUser(user);
+        break;
+      }
+      case "room": {
+        const { type: _, ...room } = event;
+        const before = this.rooms.get(room.name);
+        this.rooms.set(room.name, room);
+        // Let in anew: others may be there now.
+        if (room.joined && !before?.joined && this.roomDetails.has(room.name)) void this.loadRoom(room.name);
+        break;
+      }
+      case "room_left":
+        this.rooms.delete(event.room);
+        this.roomDetails.delete(event.room);
+        break;
+      case "room_message":
+        this.#onRoomMessage(event.room, event.message, event.mentioned);
+        break;
+      case "room_user":
+        this.#onRoomUser(event.room, event.username, event.joined);
+        break;
+      case "rooms_listed":
+        void this.loadPublicRooms();
         break;
       case "lagged":
         void this.refresh();
@@ -290,8 +354,51 @@ class Karma {
       this.threads.set(username, [...thread, message]);
     }
     if (!message.outgoing && !(this.reading === username && document.hasFocus())) {
-      this.notify(`${username}: ${shorten(message.text)}`, false, `#/messages/${encodeURIComponent(username)}`);
+      const href = `#/messages/${encodeURIComponent(username)}`;
+      this.notify(`${username}: ${shorten(message.text)}`, false, href);
+      desktop.show(username, shorten(message.text), href, `message-${message.id}`);
     }
+  }
+
+  /** Tells when the last file of a folder has arrived. */
+  #onCompleted(download: Download): void {
+    const folder = [...this.downloads.values()].filter((d) => d.directory === download.directory);
+    if (folder.some((d) => isActive(d.state))) return;
+    const name = folder.length > 1 ? folderName(download.directory) : basename(download.path);
+    desktop.show("Download complete", name, "#/transfers", `done-${download.directory}`);
+  }
+
+  #takeUser(user: User): void {
+    if (user.buddy || user.blocked || user.preferred || user.note) this.users.set(user.username, user);
+    else this.users.delete(user.username);
+  }
+
+  #onRoomMessage(name: string, message: RoomMessage, mentioned: boolean): void {
+    const room = this.rooms.get(name);
+    const theirs = message.username !== this.status?.username;
+    if (room && theirs) {
+      this.rooms.set(name, { ...room, unread: room.unread + 1, mentioned: room.mentioned || mentioned });
+    }
+    const details = this.roomDetails.get(name);
+    if (details && !details.messages.some((m) => m.id === message.id)) {
+      const messages = [...details.messages, message].slice(-500);
+      this.roomDetails.set(name, { ...details, messages });
+    }
+    if (mentioned && !(this.inRoom === name && document.hasFocus())) {
+      const href = `#/rooms/${encodeURIComponent(name)}`;
+      const text = `${message.username}: ${shorten(message.text)}`;
+      this.notify(`${name} · ${text}`, false, href);
+      desktop.show(name, text, href, `room-${message.id}`);
+    }
+  }
+
+  #onRoomUser(name: string, username: string, joined: boolean): void {
+    const room = this.rooms.get(name);
+    if (room) this.rooms.set(name, { ...room, users: Math.max(0, room.users + (joined ? 1 : -1)) });
+    const details = this.roomDetails.get(name);
+    if (!details) return;
+    const others = details.users.filter((u) => u !== username);
+    this.roomDetails.set(name, { ...details, users: joined ? [...others, username] : others });
   }
 
   /** Results come in bursts; load them once things calm down. */
@@ -384,12 +491,13 @@ class Karma {
     }
   }
 
-  async download(username: string, wanted: File[]): Promise<void> {
+  /** With a `root`, files keep their folders from that remote folder on. */
+  async download(username: string, wanted: File[], root?: string): Promise<void> {
     if (wanted.length === 0) return;
     const files = wanted.map((f) => f.path);
     const sizes = wanted.map((f) => f.size);
     try {
-      const added = await request<Download[]>("POST", "/downloads", { username, files, sizes });
+      const added = await request<Download[]>("POST", "/downloads", { username, files, sizes, root });
       for (const d of added) this.#takeDownload(d);
       this.notify(
         added.length === 1 ? "Added 1 file to transfers" : `Added ${added.length} files to transfers`,
@@ -529,6 +637,91 @@ class Karma {
     this.threads.delete(username);
   }
 
+  async updateUser(username: string, update: UserUpdate): Promise<void> {
+    try {
+      this.#takeUser(await request<User>("PUT", `/users/${encodeURIComponent(username)}`, update));
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  ownPicture(): Promise<Blob> {
+    return requestImage("/profile/picture");
+  }
+
+  /** Throws with the daemon's reason if it's refused. */
+  async setOwnPicture(picture: Blob | null): Promise<void> {
+    if (picture) await putBytes("/profile/picture", picture);
+    else await request("DELETE", "/profile/picture");
+  }
+
+  async loadPublicRooms(): Promise<void> {
+    try {
+      this.publicRooms = await request<RoomInfo[]>("GET", "/rooms/public");
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  async loadRoom(name: string): Promise<void> {
+    try {
+      const found = await request<RoomDetails>("GET", `/rooms/joined/${encodeURIComponent(name)}`);
+      // Events may already tell newer.
+      if (this.socket !== "open" || !this.rooms.has(name)) this.rooms.set(name, found.room);
+      // What was said while loading isn't in what was loaded.
+      const ids = new Set(found.messages.map((m) => m.id));
+      const meanwhile = (this.roomDetails.get(name)?.messages ?? []).filter((m) => !ids.has(m.id));
+      this.roomDetails.set(name, { users: found.users, messages: [...found.messages, ...meanwhile] });
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) {
+        this.rooms.delete(name);
+        this.roomDetails.delete(name);
+      } else {
+        this.fail(e);
+      }
+    }
+  }
+
+  async joinRoom(name: string): Promise<boolean> {
+    try {
+      const room = await request<Room>("PUT", `/rooms/joined/${encodeURIComponent(name)}`);
+      if (!this.rooms.has(room.name)) this.rooms.set(room.name, room);
+      return true;
+    } catch (e) {
+      this.fail(e);
+      return false;
+    }
+  }
+
+  async leaveRoom(name: string): Promise<void> {
+    try {
+      await request("DELETE", `/rooms/joined/${encodeURIComponent(name)}`);
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 404)) return this.fail(e);
+    }
+    this.rooms.delete(name);
+    this.roomDetails.delete(name);
+  }
+
+  /** Returns whether it was sent. */
+  async say(room: string, text: string): Promise<boolean> {
+    try {
+      await request("POST", `/rooms/joined/${encodeURIComponent(room)}`, { text });
+      return true;
+    } catch (e) {
+      this.fail(e);
+      return false;
+    }
+  }
+
+  async roomRead(name: string): Promise<void> {
+    try {
+      await request("POST", `/rooms/joined/${encodeURIComponent(name)}/read`);
+    } catch {
+      // It stays unread.
+    }
+  }
+
   async addWish(query: string, lossless: boolean): Promise<number | null> {
     try {
       const wish = await request<Wish>("POST", "/wishes", { query, lossless });
@@ -544,7 +737,8 @@ class Karma {
     try {
       const found = await request<WishResults>("GET", `/wishes/${id}`);
       this.wishResults.set(id, found.results);
-      this.wishes.set(id, found.wish);
+      // Events may already tell newer.
+      if (this.socket !== "open" || !this.wishes.has(id)) this.wishes.set(id, found.wish);
     } catch (e) {
       if (e instanceof ApiError && e.status === 404) {
         this.wishes.delete(id);

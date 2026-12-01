@@ -29,6 +29,16 @@ pub struct Config {
     pub api: ApiConfig,
     #[serde(default)]
     pub shares: SharesConfig,
+    #[serde(default)]
+    pub profile: ProfileConfig,
+}
+
+/// What others see about us.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileConfig {
+    #[serde(default)]
+    pub description: String,
 }
 
 /// Folders shared with the network.
@@ -41,6 +51,12 @@ pub struct SharesConfig {
     /// Uploads running at once.
     #[serde(default = "default_upload_slots")]
     pub upload_slots: usize,
+    /// Whether to notice changes in the folders as they happen.
+    #[serde(default = "default_watch")]
+    pub watch: bool,
+    /// Scan the folders this often in any case; 0 for never.
+    #[serde(default = "default_rescan_minutes")]
+    pub rescan_minutes: u32,
 }
 
 impl Default for SharesConfig {
@@ -48,8 +64,18 @@ impl Default for SharesConfig {
         Self {
             directories: Vec::new(),
             upload_slots: default_upload_slots(),
+            watch: default_watch(),
+            rescan_minutes: default_rescan_minutes(),
         }
     }
+}
+
+fn default_watch() -> bool {
+    true
+}
+
+fn default_rescan_minutes() -> u32 {
+    60
 }
 
 fn default_upload_slots() -> usize {
@@ -169,6 +195,12 @@ pub struct NetworkConfig {
     /// Whether to have the router forward the port.
     #[serde(default = "default_port_mapping")]
     pub port_mapping: bool,
+    /// Total speed of downloads in KB/s; 0 for no limit.
+    #[serde(default)]
+    pub download_limit: u32,
+    /// Total speed of uploads in KB/s; 0 for no limit.
+    #[serde(default)]
+    pub upload_limit: u32,
 }
 
 impl Default for NetworkConfig {
@@ -177,6 +209,8 @@ impl Default for NetworkConfig {
             listen_port: default_listen_port(),
             max_peer_connections: default_max_peer_connections(),
             port_mapping: default_port_mapping(),
+            download_limit: 0,
+            upload_limit: 0,
         }
     }
 }
@@ -298,6 +332,67 @@ pub mod edit {
     pub fn set_download_directory(config: &Path, dir: &Path) -> Result<(), ConfigError> {
         update(config, |doc| {
             table(doc, "downloads")["directory"] = value(collapse_home(dir));
+        })
+    }
+
+    /// Settings changed together.
+    #[derive(Debug, Clone)]
+    pub struct Options {
+        pub max_active_downloads: usize,
+        pub upload_slots: usize,
+        pub download_limit: u32,
+        pub upload_limit: u32,
+        pub listen_port: u16,
+        pub description: String,
+    }
+
+    /// Saves the options that differ from what they were `before`.
+    pub fn set_options(
+        config: &Path,
+        before: &Options,
+        options: &Options,
+    ) -> Result<(), ConfigError> {
+        let number = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+        update(config, |doc| {
+            let mut set = |section: &str, key: &str, old: i64, new: i64| {
+                if old != new {
+                    table(doc, section)[key] = value(new);
+                }
+            };
+            let (old, new) = (before, options);
+            set(
+                "downloads",
+                "max_active",
+                number(old.max_active_downloads),
+                number(new.max_active_downloads),
+            );
+            set(
+                "shares",
+                "upload_slots",
+                number(old.upload_slots),
+                number(new.upload_slots),
+            );
+            set(
+                "network",
+                "download_limit",
+                old.download_limit.into(),
+                new.download_limit.into(),
+            );
+            set(
+                "network",
+                "upload_limit",
+                old.upload_limit.into(),
+                new.upload_limit.into(),
+            );
+            set(
+                "network",
+                "listen_port",
+                old.listen_port.into(),
+                new.listen_port.into(),
+            );
+            if old.description != new.description {
+                table(doc, "profile")["description"] = value(new.description.as_str());
+            }
         })
     }
 

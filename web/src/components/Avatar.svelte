@@ -1,8 +1,10 @@
 <script lang="ts">
   // A user's picture if one is given, else their initial on a color of their own.
+  import { nameHue } from "../lib/format";
+
   let { username, src = null, size = 32 }: { username: string; src?: string | null; size?: number } = $props();
 
-  const hue = $derived([...username].reduce((h, c) => (h * 31 + (c.codePointAt(0) ?? 0)) % 360, 7));
+  const hue = $derived(nameHue(username));
   const initial = $derived(([...username].find((c) => /[\p{L}\p{N}]/u.test(c)) ?? "?").toUpperCase());
 
   /** A picture the browser can't decode. */

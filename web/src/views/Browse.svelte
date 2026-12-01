@@ -2,11 +2,13 @@
   import Avatar from "../components/Avatar.svelte";
   import Empty from "../components/Empty.svelte";
   import Icon from "../components/Icon.svelte";
+  import PresenceDot from "../components/PresenceDot.svelte";
   import QualityBadge from "../components/QualityBadge.svelte";
+  import UserActions from "../components/UserActions.svelte";
   import { basename, bytes, displayPath, dirname, duration, fold, folderName, isAudio, plural, quality } from "../lib/format";
   import { shareTree, type TreeNode } from "../lib/group";
   import { karma } from "../lib/store.svelte";
-  import type { Folder, Shares, UserInfo } from "../lib/types";
+  import type { File, Folder, Shares, User, UserInfo } from "../lib/types";
 
   let { username }: { username: string | null } = $props();
 
@@ -19,6 +21,10 @@
   let error = $state<string | null>(null);
   let filter = $state("");
   let selected = $state.raw<Folder | null>(null);
+  /** The tree's folder that was picked; its subfolders can be had with it. */
+  let node = $state.raw<TreeNode | null>(null);
+  let confirming = $state(false);
+  let note = $state("");
   let picture = $state<string | null>(null);
   /** Paths of the unfolded folders in the tree. */
   let unfolded = $state.raw<Set<string>>(new Set());
@@ -83,6 +89,7 @@
   /** Shows a folder's files, and unfolds the tree down to it. */
   function select(folder: Folder | null) {
     selected = folder;
+    node = null;
     if (!folder) return;
     const open = new Set(unfolded);
     for (let path = dirname(folder.path); path; path = dirname(path)) open.add(path);
@@ -95,9 +102,55 @@
     unfolded = open;
   }
 
-  function pick(node: TreeNode) {
-    if (node.folder) selected = node.folder;
-    if (node.children.length) toggle(node.path);
+  function pick(picked: TreeNode) {
+    selected = picked.folder;
+    node = picked;
+    confirming = false;
+    if (picked.children.length) toggle(picked.path);
+  }
+
+  /** Files in a folder and everything below it. */
+  function below(n: TreeNode): File[] {
+    return [...(n.folder?.files ?? []), ...n.children.flatMap(below)];
+  }
+
+  const whole = $derived(node && node.children.length > 0 ? below(node) : []);
+  const wholeSize = $derived(whole.reduce((a, f) => a + f.size, 0));
+  const missing = $derived(username ? whole.filter((f) => !karma.isQueued(username, f.path)) : []);
+
+  /** Many files are asked about first. */
+  const MANY = 200;
+
+  function downloadTree() {
+    if (!node || !username) return;
+    if (missing.length > MANY && !confirming) {
+      confirming = true;
+      return;
+    }
+    confirming = false;
+    void karma.download(username, missing, node.path);
+  }
+
+  const person = $derived(username ? karma.users.get(username) : undefined);
+
+  // The note as saved, until it's being changed.
+  const savedNote = $derived(person?.note ?? "");
+  $effect(() => {
+    note = savedNote;
+  });
+
+  function saveNote() {
+    if (username && note.trim() !== (person?.note ?? "")) void karma.updateUser(username, { note });
+  }
+
+  const buddies = $derived([...karma.users.values()].filter((u) => u.buddy).sort(byPresence));
+  const blocked = $derived([...karma.users.values()].filter((u) => u.blocked));
+
+  function byPresence(a: User, b: User): number {
+    const rank = { online: 0, away: 1, offline: 2 };
+    return (
+      rank[a.presence ?? "offline"] - rank[b.presence ?? "offline"] || a.username.localeCompare(b.username)
+    );
   }
 
   function submit(event: SubmitEvent) {
@@ -156,7 +209,7 @@
       [...karma.downloads.values()].sort((a, b) => b.id - a.id).map((d) => d.username),
     ),
     ...new Set([...karma.uploads.values()].sort((a, b) => b.id - a.id).map((u) => u.username)),
-  ].filter((u, i, all) => all.indexOf(u) === i).slice(0, 12));
+  ].filter((u, i, all) => all.indexOf(u) === i && !karma.users.get(u)?.buddy).slice(0, 12));
 
   const selectedQuality = $derived(selected ? quality(selected.files) : null);
   const selectedSize = $derived(selected?.files.reduce((a, f) => a + f.size, 0) ?? 0);
@@ -206,15 +259,31 @@
             <span>{plural(info.upload_slots, "upload slot")}</span>
           {/if}
         </p>
+        {#if person}
+          <form class="mt-1.5 flex max-w-md items-center gap-1.5" onsubmit={(e) => (e.preventDefault(), saveNote())}>
+            <Icon name="note" size={13} class="text-muted" />
+            <input
+              class="w-full bg-transparent text-[13px] outline-none placeholder:text-muted focus:underline"
+              placeholder="Add a note, only for you"
+              aria-label="Note about {username}"
+              maxlength="2000"
+              bind:value={note}
+              onblur={saveNote}
+            />
+          </form>
+        {/if}
         {#if info?.description.trim()}
           <p class="mt-2 max-h-24 max-w-3xl overflow-y-auto text-[13px] break-words whitespace-pre-line text-muted">
             {info.description.trim()}
           </p>
         {/if}
       </div>
-      <a class="btn-outline shrink-0" href="#/messages/{encodeURIComponent(username)}">
-        <Icon name="message" size={15} /><span class="max-sm:hidden">Message</span>
-      </a>
+      <div class="flex shrink-0 items-center gap-1">
+        <UserActions {username} />
+        <a class="btn-outline" href="#/messages/{encodeURIComponent(username)}">
+          <Icon name="message" size={15} /><span class="max-sm:hidden">Message</span>
+        </a>
+      </div>
     </div>
   {/if}
 
@@ -259,30 +328,30 @@
             {/each}
             {@render moreRows(matches.length)}
           {:else}
-            {#each rows.slice(0, shown) as { node, depth } (node.path)}
-              {@const current = node.folder !== null && selected === node.folder}
-              {@const inside = node.children.length > 0}
+            {#each rows.slice(0, shown) as { node: n, depth } (n.path)}
+              {@const current = node ? node.path === n.path : n.folder !== null && selected === n.folder}
+              {@const inside = n.children.length > 0}
               <li>
                 <button
                   class="flex h-8 w-full items-center gap-1.5 rounded-lg pr-2 text-left {current
                     ? 'bg-accent-soft'
                     : 'hover:bg-surface-2'}"
                   style="padding-left: {6 + Math.min(depth, 10) * 16}px"
-                  aria-expanded={inside ? unfolded.has(node.path) : undefined}
+                  aria-expanded={inside ? unfolded.has(n.path) : undefined}
                   aria-current={current}
-                  title={displayPath(node.path)}
-                  onclick={() => pick(node)}
+                  title={displayPath(n.path)}
+                  onclick={() => pick(n)}
                 >
                   <Icon
                     name="chevron"
                     size={14}
-                    class="text-muted transition-transform {inside ? '' : 'invisible'} {unfolded.has(node.path)
+                    class="text-muted transition-transform {inside ? '' : 'invisible'} {unfolded.has(n.path)
                       ? 'rotate-90'
                       : ''}"
                   />
                   <Icon name="folder" size={15} class={current ? "text-accent" : "text-muted"} />
-                  <span class="min-w-0 flex-1 truncate">{node.name}</span>
-                  <span class="num shrink-0 text-[11px] text-muted">{node.files.toLocaleString()}</span>
+                  <span class="min-w-0 flex-1 truncate">{n.name}</span>
+                  <span class="num shrink-0 text-[11px] text-muted">{n.files.toLocaleString()}</span>
                 </button>
               </li>
             {:else}
@@ -294,6 +363,32 @@
       </section>
 
       <section class="card flex min-h-64 flex-col overflow-hidden" aria-label="Files">
+        {#if node && username && whole.length > 0}
+          <div class="flex items-center gap-3 border-b border-line bg-surface-2/40 px-4 py-2.5">
+            <Icon name="layers" size={16} class="text-muted" />
+            <p class="num min-w-0 flex-1 truncate text-[13px]">
+              <span class="font-medium">{node.name}</span>
+              <span class="text-muted">
+                with everything in it · {plural(whole.length, "file")} · {bytes(wholeSize)}
+              </span>
+            </p>
+            <button
+              class={confirming ? "btn-primary shrink-0" : "btn-outline shrink-0"}
+              disabled={missing.length === 0}
+              onclick={downloadTree}
+              onblur={() => (confirming = false)}
+            >
+              <Icon name={missing.length === 0 ? "check" : "download"} size={14} />
+              {missing.length === 0
+                ? "Queued"
+                : confirming
+                  ? `Really ${plural(missing.length, "file")}?`
+                  : missing.length < whole.length
+                    ? "Rest"
+                    : "Download all"}
+            </button>
+          </div>
+        {/if}
         {#if selected && username}
           {@const folder = selected}
           {@const user = username}
@@ -341,16 +436,48 @@
             {/each}
           </ul>
         {:else}
-          <p class="m-auto p-6 text-[13px] text-muted">Pick a folder to see its files.</p>
+          <p class="m-auto p-6 text-center text-[13px] text-muted">
+            {node ? "No files in this folder itself, only in those below." : "Pick a folder to see its files."}
+          </p>
         {/if}
       </section>
     </div>
   {:else if !username}
-    <div class="card mt-5">
-      <Empty icon="browse" title="Browse someone's shares">
-        Enter a username, or click one in your search results.
-      </Empty>
-    </div>
+    {#if buddies.length > 0}
+      <h2 class="mt-6 mb-2 text-[13px] font-medium text-muted">Buddies</h2>
+      <ul class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+        {#each buddies as user (user.username)}
+          <li>
+            <a
+              class="card flex items-center gap-3 p-3 transition-colors hover:border-accent/50 {user.presence === 'online' ||
+              user.presence === 'away'
+                ? ''
+                : 'opacity-70'}"
+              href="#/browse/{encodeURIComponent(user.username)}"
+            >
+              <span class="relative">
+                <Avatar username={user.username} size={34} /><PresenceDot username={user.username} />
+              </span>
+              <span class="min-w-0">
+                <span class="flex items-center gap-1.5">
+                  <span class="truncate font-medium">{user.username}</span>
+                  {#if user.preferred}<Icon name="priority" size={12} class="text-accent" />{/if}
+                </span>
+                <span class="num block truncate text-[12px] text-muted">
+                  {user.note || (user.files != null ? plural(user.files, "file") : "")}
+                </span>
+              </span>
+            </a>
+          </li>
+        {/each}
+      </ul>
+    {:else}
+      <div class="card mt-5">
+        <Empty icon="browse" title="Browse someone's shares">
+          Enter a username, or click one in your search results. People you add to your buddies show up here.
+        </Empty>
+      </div>
+    {/if}
     {#if known.length > 0}
       <h2 class="mt-6 mb-2 text-[13px] font-medium text-muted">From your transfers</h2>
       <ul class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
@@ -362,6 +489,24 @@
             >
               <Avatar username={user} size={34} /><span class="truncate font-medium">{user}</span>
             </a>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+    {#if blocked.length > 0}
+      <h2 class="mt-6 mb-2 text-[13px] font-medium text-muted">Blocked</h2>
+      <ul class="flex flex-wrap gap-2">
+        {#each blocked as user (user.username)}
+          <li class="flex h-8 items-center gap-1 rounded-full border border-line bg-surface pr-1 pl-3 text-[13px]">
+            {user.username}
+            <button
+              class="icon-btn size-6"
+              aria-label="Unblock {user.username}"
+              title="Unblock"
+              onclick={() => karma.updateUser(user.username, { blocked: false })}
+            >
+              <Icon name="x" size={13} />
+            </button>
           </li>
         {/each}
       </ul>

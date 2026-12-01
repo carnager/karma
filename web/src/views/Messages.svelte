@@ -2,11 +2,20 @@
   import Avatar from "../components/Avatar.svelte";
   import Empty from "../components/Empty.svelte";
   import Icon from "../components/Icon.svelte";
+  import PresenceDot from "../components/PresenceDot.svelte";
+  import RoomPicker from "../components/RoomPicker.svelte";
+  import RoomView from "../components/RoomView.svelte";
+  import UserActions from "../components/UserActions.svelte";
   import { ago } from "../lib/format";
   import { karma } from "../lib/store.svelte";
   import type { Message } from "../lib/types";
 
-  let { username }: { username: string | null } = $props();
+  let { username, room }: { username: string | null; room: string | null } = $props();
+
+  /** A conversation or room is open. */
+  const open = $derived(username != null || room != null);
+  const rooms = $derived([...karma.rooms.values()].sort((a, b) => a.name.localeCompare(b.name)));
+  let picking = $state(false);
 
   /** What the daemon sends at once. */
   const PAGE = 200;
@@ -116,11 +125,11 @@
 <div
   class="mx-auto flex h-[calc(100dvh-8.25rem)] max-w-[1400px] flex-col px-4 py-5 lg:h-[calc(100dvh-2rem)] lg:px-8 lg:py-6"
 >
-  <h1 class="shrink-0 text-[22px] font-semibold tracking-tight {username ? 'max-md:hidden' : ''}">Messages</h1>
+  <h1 class="shrink-0 text-[22px] font-semibold tracking-tight {open ? 'max-md:hidden' : ''}">Chat</h1>
 
   <div class="mt-4 grid min-h-0 flex-1 gap-3 max-md:mt-0 md:grid-cols-[18rem_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)]">
     <section
-      class="card flex min-h-0 flex-col overflow-hidden {username ? 'max-md:hidden' : 'max-md:mt-4'}"
+      class="card flex min-h-0 flex-col overflow-hidden {open ? 'max-md:hidden' : 'max-md:mt-4'}"
       aria-label="Conversations"
     >
       <form class="flex gap-2 border-b border-line p-2" onsubmit={start}>
@@ -137,6 +146,33 @@
         </button>
       </form>
       <ul class="flex-1 overflow-y-auto p-1.5">
+        <li class="flex items-center px-2 pt-1 pb-0.5 text-[12px] font-medium text-muted">
+          Rooms
+          <button class="icon-btn ml-auto" aria-label="Find rooms" title="Find rooms" onclick={() => (picking = true)}>
+            <Icon name="plus" size={14} />
+          </button>
+        </li>
+        {#each rooms as r (r.name)}
+          <li>
+            <a
+              href="#/rooms/{encodeURIComponent(r.name)}"
+              class="flex h-8 items-center gap-2 rounded-lg px-2 text-[13px] {r.name === room
+                ? 'bg-accent-soft'
+                : 'hover:bg-surface-2'} {r.joined ? '' : 'opacity-60'}"
+              aria-current={r.name === room ? "page" : undefined}
+            >
+              <Icon name="hash" size={14} class="text-muted" />
+              <span class="truncate {r.unread ? 'font-semibold' : ''}">{r.name}</span>
+              {#if r.unread}
+                <span
+                  class="badge ml-auto h-4 px-1 {r.mentioned ? 'bg-accent text-accent-fg' : 'bg-surface-2 text-muted'}"
+                  >{r.unread > 99 ? "99+" : r.unread}</span
+                >
+              {/if}
+            </a>
+          </li>
+        {/each}
+        <li class="px-2 pt-3 pb-0.5 text-[12px] font-medium text-muted">People</li>
         {#each list as c (c.username)}
           <li>
             <a
@@ -146,7 +182,10 @@
                 : 'hover:bg-surface-2'}"
               aria-current={c.username === username ? "page" : undefined}
             >
-              <Avatar username={c.username} size={34} />
+              <span class="relative">
+                <Avatar username={c.username} size={34} />
+                <PresenceDot username={c.username} />
+              </span>
               <span class="min-w-0 flex-1">
                 <span class="flex items-baseline gap-2">
                   <span class="truncate text-[13px] {c.unread ? 'font-semibold' : 'font-medium'}">{c.username}</span>
@@ -167,15 +206,18 @@
       </ul>
     </section>
 
-    <section class="card flex min-h-0 flex-col overflow-hidden {username ? '' : 'max-md:hidden'}" aria-label="Messages">
-      {#if username}
+    <section class="card flex min-h-0 flex-col overflow-hidden {open ? '' : 'max-md:hidden'}" aria-label="Messages">
+      {#if room}
+        {#key room}<RoomView name={room} />{/key}
+      {:else if username}
         <header class="flex items-center gap-2.5 border-b border-line px-3 py-2.5">
           <a class="icon-btn md:hidden" href="#/messages" aria-label="Back to conversations"><Icon name="back" /></a>
           <Avatar {username} size={30} />
           <h2 class="min-w-0 flex-1 truncate font-medium">{username}</h2>
-          <a class="btn-ghost" href="#/browse/{encodeURIComponent(username)}">
-            <Icon name="browse" size={15} /><span class="max-sm:hidden">Browse</span>
+          <a class="icon-btn" href="#/browse/{encodeURIComponent(username)}" aria-label="Browse" title="Browse">
+            <Icon name="browse" size={15} />
           </a>
+          <UserActions {username} />
           {#if thread && thread.length > 0}
             <button
               class={confirming ? "btn bg-err-soft text-err" : "btn-ghost"}
@@ -240,11 +282,13 @@
         </form>
       {:else}
         <div class="m-auto">
-          <Empty icon="message" title="Private messages">
-            Pick a conversation, or message someone from their profile or a search result.
+          <Empty icon="message" title="Chat">
+            Pick a conversation or room, or message someone from their profile or a search result.
           </Empty>
         </div>
       {/if}
     </section>
   </div>
 </div>
+
+{#if picking}<RoomPicker onclose={() => (picking = false)} />{/if}

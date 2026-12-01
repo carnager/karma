@@ -16,7 +16,7 @@ use karma_config::Config;
 use karma_core::{ClientConfig, SessionConfig};
 use karma_portmap::Mapper;
 use karma_store::Store;
-use karmad::{Daemon, DaemonConfig, Patience, api, open_files, token};
+use karmad::{Daemon, DaemonConfig, Options, Patience, ShareWatch, api, open_files, token};
 use tracing::info;
 
 #[derive(Default)]
@@ -122,6 +122,21 @@ async fn run() -> Result<(), String> {
             mapper: Mapper::network(),
             switch_sources: config.downloads.switch_sources,
             patience: Patience::default(),
+            options: Options {
+                max_active_downloads: config.downloads.max_active,
+                upload_slots: config.shares.upload_slots,
+                download_limit: config.network.download_limit,
+                upload_limit: config.network.upload_limit,
+                listen_port: config.network.listen_port,
+                description: config.profile.description.clone(),
+            },
+            picture_path: Some(db.with_file_name("profile-picture")),
+            share_watch: ShareWatch {
+                live: config.shares.watch,
+                every: (config.shares.rescan_minutes > 0)
+                    .then(|| Duration::from_mins(config.shares.rescan_minutes.into())),
+                ..ShareWatch::default()
+            },
             download_dir: config.downloads.directory().map_err(|e| e.to_string())?,
             share_dirs: config.shares.directories().map_err(|e| e.to_string())?,
             config_path: Some(config_path.clone()),

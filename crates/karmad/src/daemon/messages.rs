@@ -19,6 +19,19 @@ const PAGE: u32 = 200;
 /// How some clients ask which client we are. Nothing for people to read.
 const VERSION_QUERY: &str = "\u{1}VERSION\u{1}";
 
+/// A message the way it's sent: a single line, not too long.
+pub(super) fn sendable(text: &str) -> Result<String, DaemonError> {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = text.replace(char::is_control, "");
+    if text.is_empty() {
+        return Err(DaemonError::BadRequest("the message is empty".into()));
+    }
+    if text.len() > MAX_SENT {
+        return Err(DaemonError::BadRequest("the message is too long".into()));
+    }
+    Ok(text)
+}
+
 fn message(m: StoredMessage) -> api::Message {
     api::Message {
         id: m.id,
@@ -55,21 +68,13 @@ impl Daemon {
     /// Sends a message. The server keeps it for users who are offline.
     pub fn send_message(&self, username: &str, text: &str) -> Result<api::Message, DaemonError> {
         let bad = |reason: &str| Err(DaemonError::BadRequest(reason.to_owned()));
-        // Messages are single lines.
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let text = text.replace(char::is_control, "");
         if username.trim().is_empty() {
             return bad("the username is empty");
         }
         if username == self.config.session.username {
             return bad("that's you");
         }
-        if text.is_empty() {
-            return bad("the message is empty");
-        }
-        if text.len() > MAX_SENT {
-            return bad("the message is too long");
-        }
+        let text = sendable(text)?;
         let request = ServerRequest::MessageUser {
             username: username.to_owned(),
             message: text.clone(),
@@ -106,6 +111,8 @@ impl Daemon {
     pub(super) fn on_message(&self, id: u32, at: u32, username: &str, text: &str) {
         if text == VERSION_QUERY {
             debug!(username, "ignoring a version query");
+        } else if self.is_blocked(username) {
+            debug!(username, "ignoring a message from a blocked user");
         } else {
             let text: String = text.chars().take(MAX_KEPT).collect();
             let saved = lock(&self.store).receive_message(username, id, at, &text);

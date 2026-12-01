@@ -44,6 +44,10 @@
   );
   const groups = $derived(transferGroups(visible));
 
+  const limits = $derived({
+    down: karma.settings?.download_limit ?? 0,
+    up: karma.settings?.upload_limit ?? 0,
+  });
   const peaks = $derived({
     down: karma.history.reduce((m, s) => Math.max(m, s.down), 0),
     up: karma.history.reduce((m, s) => Math.max(m, s.up), 0),
@@ -143,7 +147,7 @@
             <Icon name={of} size={14} class={of === "down" ? "text-down" : "text-up"} />{label}
           </h2>
           <span class="num ml-auto hidden text-[12px] text-muted sm:inline">
-            {peaks[of] > 0 ? `peak ${speed(peaks[of])}` : "idle"} · 2 min
+            {limits[of] ? `limit ${speed(limits[of] * 1024)} · ` : ""}{peaks[of] > 0 ? `peak ${speed(peaks[of])}` : "idle"} · 2 min
           </span>
         </div>
         <p class="px-4 text-[20px] font-semibold sm:text-[24px] tracking-tight">{speed(rate)}</p>

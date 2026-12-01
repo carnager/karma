@@ -1,7 +1,9 @@
 <script lang="ts">
+  import Avatar from "../components/Avatar.svelte";
   import FolderPicker from "../components/FolderPicker.svelte";
   import Icon, { type IconName } from "../components/Icon.svelte";
   import { connectionView } from "../lib/connection";
+  import { desktop } from "../lib/desktop.svelte";
   import { ago, bytes } from "../lib/format";
   import { karma } from "../lib/store.svelte";
   import { theme, type Theme } from "../lib/theme.svelte";
@@ -63,6 +65,84 @@
         };
     }
   });
+
+  /** A number typed into a settings field, if it's a whole one. */
+  function number(event: Event): number | null {
+    const input = event.currentTarget as HTMLInputElement;
+    const value = input.value.trim() === "" ? 0 : Number(input.value);
+    if (Number.isInteger(value) && value >= 0) return value;
+    return null;
+  }
+
+  async function change(event: Event, now: number, update: (n: number) => SettingsUpdate, done: string) {
+    const input = event.currentTarget as HTMLInputElement;
+    const n = number(event);
+    if (n == null) error = "That has to be a whole number.";
+    else await save(update(n), done);
+    // What's shown is what counts, also if it was refused.
+    if (error) input.value = String(now);
+  }
+
+  // --- profile ---
+
+  let description = $state("");
+  let picture = $state<string | null>(null);
+
+  // Only what changes here replaces what's being written.
+  const savedDescription = $derived(settings?.description ?? "");
+  $effect(() => {
+    description = savedDescription;
+  });
+
+  const hasPicture = $derived(settings?.has_picture ?? false);
+  /** Counts changes of the picture. */
+  let pictures = $state(0);
+  $effect(() => {
+    void pictures;
+    if (!hasPicture) {
+      picture = null;
+      return;
+    }
+    let gone = false;
+    let url: string | null = null;
+    karma.ownPicture().then(
+      (blob) => {
+        if (gone) return;
+        url = URL.createObjectURL(blob);
+        picture = url;
+      },
+      () => {},
+    );
+    return () => {
+      gone = true;
+      if (url) URL.revokeObjectURL(url);
+    };
+  });
+
+  async function setPicture(file: Blob | null) {
+    error = null;
+    saving = true;
+    try {
+      await karma.setOwnPicture(file);
+      pictures++;
+      karma.notify(file ? "Picture saved" : "Picture removed");
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      saving = false;
+    }
+  }
+
+  function pickPicture(event: Event & { currentTarget: HTMLInputElement }) {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
+    if (file) void setPicture(file);
+  }
+
+  async function setNotifications(on: boolean) {
+    const now = await desktop.set(on);
+    if (on && !now) karma.notify("The browser doesn't allow notifications from this page", true);
+  }
 
   const themes: [Theme, string, IconName][] = [
     ["system", "System", "monitor"],
@@ -132,6 +212,30 @@
     </div>
   </section>
 
+  <section class="card mt-4 flex flex-wrap items-center gap-3 p-4">
+    <div class="min-w-48 flex-1">
+      <h2 class="font-medium">Notifications</h2>
+      <p class="mt-0.5 text-[13px] text-muted">
+        {desktop.possible
+          ? "For messages, finished folders and wishlist finds, while you're looking elsewhere. Only for this browser."
+          : "This browser only allows them on https, or on the machine karmad runs on."}
+      </p>
+    </div>
+    <label class="flex cursor-pointer items-center gap-2 text-[13px]">
+      <input
+        type="checkbox"
+        class="size-4 accent-[var(--accent)]"
+        disabled={!desktop.possible}
+        checked={desktop.on}
+        onchange={(e) => {
+          const input = e.currentTarget;
+          void setNotifications(input.checked).then(() => (input.checked = desktop.on));
+        }}
+      />
+      <Icon name="bell" size={15} />On
+    </label>
+  </section>
+
   {#if karma.status}
     {@const status = karma.status}
     <section class="card mt-4 p-4">
@@ -183,19 +287,103 @@
       {/if}
       {#if connection.detail}<p class="mt-2 text-[13px] text-err">{connection.detail}</p>{/if}
       <dl class="mt-3 grid grid-cols-2 gap-x-4 gap-y-3 text-[13px] sm:grid-cols-4">
-        {#each [["Account", status.username], ["Server", status.server], ["Listening on", status.listen_port ? `port ${status.listen_port}` : "–"], ["karmad", status.version]] as [name, value] (name)}
+        {#each [["Account", status.username], ["Server", status.server], ["karmad", status.version]] as [name, value] (name)}
           <div class="min-w-0">
             <dt class="text-[12px] text-muted">{name}</dt>
             <dd class="num truncate" title={value}>{value}</dd>
           </div>
         {/each}
+        {#if settings}
+          <div class="min-w-0">
+            <dt class="text-[12px] text-muted"><label for="port">Port</label></dt>
+            <dd class="mt-0.5">
+              <input
+                id="port"
+                class="input num h-7 w-24"
+                type="number"
+                min="1024"
+                max="65535"
+                title="Changing it connects anew"
+                disabled={saving}
+                value={settings.listen_port}
+                onchange={(e) => change(e, settings.listen_port, (n) => ({ listen_port: n }), "Port saved, connecting anew")}
+              />
+            </dd>
+          </div>
+        {/if}
       </dl>
+      {#if settings && status.listen_port && status.listen_port !== settings.listen_port}
+        <p class="mt-2 text-[12px] text-warn">
+          Port {settings.listen_port} is taken on this machine; using {status.listen_port} instead.
+        </p>
+      {/if}
     </section>
   {/if}
 
   {#if !settings}
     <p class="mt-6 text-[13px] text-muted">Loading…</p>
   {:else}
+    <section class="card mt-4 p-4">
+      <h2 class="font-medium">Transfers</h2>
+      <p class="mt-0.5 text-[13px] text-muted">Changes apply to running transfers too.</p>
+      <div class="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
+        {#snippet field(label: string, unit: string, value: number, min: number, max: number, update: (n: number) => SettingsUpdate, empty: string)}
+          <label class="block text-[12px] text-muted">
+            {label}
+            <span class="relative mt-1 block">
+              <input
+                class="input num {unit ? 'pr-11' : ''}"
+                type="number"
+                {min}
+                {max}
+                placeholder={empty}
+                disabled={saving}
+                value={value || min ? value : ""}
+                onchange={(e) => change(e, value, update, "Saved")}
+              />
+              {#if unit}
+                <span class="pointer-events-none absolute top-1/2 right-2.5 -translate-y-1/2 text-[12px]">{unit}</span>
+              {/if}
+            </span>
+          </label>
+        {/snippet}
+        {@render field("Download limit", "KB/s", settings.download_limit, 0, 10_000_000, (n) => ({ download_limit: n }), "None")}
+        {@render field("Upload limit", "KB/s", settings.upload_limit, 0, 10_000_000, (n) => ({ upload_limit: n }), "None")}
+        {@render field("Downloads at once", "", settings.max_active_downloads, 1, 1000, (n) => ({ max_active_downloads: n }), "")}
+        {@render field("Uploads at once", "", settings.upload_slots, 0, 100, (n) => ({ upload_slots: n }), "0")}
+      </div>
+    </section>
+
+    <section class="card mt-4 p-4">
+      <h2 class="font-medium">Profile</h2>
+      <p class="mt-0.5 text-[13px] text-muted">What others see when they look you up.</p>
+      <div class="mt-3 flex flex-wrap items-start gap-4">
+        <div class="flex flex-col items-center gap-2">
+          <Avatar username={karma.status?.username ?? ""} src={picture} size={72} />
+          <label class="btn-outline h-7 cursor-pointer px-2 text-[12px] focus-within:outline-2 focus-within:outline-accent">
+            Picture…
+            <input class="sr-only" type="file" accept="image/png,image/jpeg,image/gif,image/webp" disabled={saving} onchange={pickPicture} />
+          </label>
+          {#if settings.has_picture}
+            <button class="btn-ghost h-6 px-2 text-[12px]" disabled={saving} onclick={() => setPicture(null)}>Remove</button>
+          {/if}
+        </div>
+        <form
+          class="flex min-w-56 flex-1 flex-col gap-2"
+          onsubmit={(e) => (e.preventDefault(), void save({ description }, "Profile saved"))}
+        >
+          <textarea
+            class="input h-28 resize-y py-2 leading-relaxed"
+            placeholder="Say something about yourself"
+            aria-label="Profile text"
+            maxlength="4000"
+            bind:value={description}
+          ></textarea>
+          <button class="btn-primary self-end" disabled={saving || description.trim() === settings.description}>Save</button>
+        </form>
+      </div>
+    </section>
+
     <section class="card mt-4 p-4">
       <h2 class="font-medium">Downloads</h2>
       <p class="mt-0.5 text-[13px] text-muted">
@@ -237,7 +425,7 @@
       <div class="flex items-start gap-3">
         <div class="flex-1">
           <h2 class="font-medium">Shared folders</h2>
-          <p class="mt-0.5 text-[13px] text-muted">What other users can browse and download from you.</p>
+          <p class="mt-0.5 text-[13px] text-muted">What other users can browse and download from you. New files are noticed by themselves.</p>
         </div>
         <button class="btn-outline" disabled={saving} onclick={() => (picking = "share")}>
           <Icon name="plus" size={14} />Choose folders…

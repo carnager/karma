@@ -11,7 +11,7 @@
   import Wishlist from "./views/Wishlist.svelte";
 
   interface Route {
-    view: "search" | "wishlist" | "messages" | "transfers" | "browse" | "settings";
+    view: "search" | "wishlist" | "messages" | "rooms" | "transfers" | "browse" | "settings";
     arg: string | null;
   }
 
@@ -20,7 +20,7 @@
     const decoded = arg ? decodeURIComponent(arg) : null;
     if (view === "transfers") return { view, arg: arg === "uploads" ? "uploads" : null };
     if (view === "settings") return { view, arg: null };
-    if (view === "browse" || view === "messages" || view === "wishlist") return { view, arg: decoded };
+    if (view === "browse" || view === "messages" || view === "rooms" || view === "wishlist") return { view, arg: decoded };
     return { view: "search", arg: decoded };
   }
 
@@ -44,7 +44,9 @@
     {:else if route.view === "settings"}
       <Settings />
     {:else if route.view === "messages"}
-      <Messages username={route.arg} />
+      <Messages username={route.arg} room={null} />
+    {:else if route.view === "rooms"}
+      <Messages username={null} room={route.arg} />
     {:else if route.view === "wishlist"}
       <Wishlist wishId={route.arg ? Number(route.arg) : null} />
     {:else if route.view === "browse"}

@@ -211,6 +211,13 @@ fn wire_folder(folder: &IndexedFolder) -> SharedFolder {
     }
 }
 
+/// Whether a file or folder by this name may be shared: not if it's hidden,
+/// and not while it's being downloaded.
+#[must_use]
+pub fn is_shareable(name: &str) -> bool {
+    !name.starts_with('.') && Path::new(name).extension().is_none_or(|ext| ext != "part")
+}
+
 /// How often a scan reports progress.
 const PROGRESS_EVERY: usize = 500;
 
@@ -248,7 +255,7 @@ impl Scan<'_> {
                 debug!(path = %entry.path().display(), "skipping name that isn't UTF-8");
                 continue;
             };
-            if name.starts_with('.') {
+            if !is_shareable(&name) {
                 continue;
             }
             let path = entry.path();
@@ -322,6 +329,7 @@ mod tests {
         write(&music.join("Artist/Album/02 - Song.mp3"), 20);
         write(&music.join("Artist/Album/cover.jpg"), 5);
         write(&music.join("Artist/Album/.DS_Store"), 1);
+        write(&music.join("Artist/Album/03.mp3.0a1b2c3d.part"), 1);
         write(&music.join(".hidden/secret.mp3"), 1);
         write(&music.join("loose.flac"), 7);
         fs::create_dir_all(music.join("Empty")).unwrap();

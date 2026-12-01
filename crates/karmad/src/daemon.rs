@@ -1,8 +1,12 @@
 //! The daemon's state and its connection to the Soulseek network.
 
 mod messages;
+mod options;
+mod people;
 mod ports;
+mod rooms;
 mod sources;
+mod watch;
 mod wishes;
 
 use std::collections::BTreeMap;
@@ -12,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use karma_api as api;
-use karma_core::client::download::safe_folder_name;
+use karma_core::client::download::local_folder;
 use karma_core::server::ServerError;
 use karma_core::session::SessionError;
 use karma_core::{
@@ -28,9 +32,14 @@ use tokio::sync::{Notify, broadcast, mpsc};
 use tracing::{info, warn};
 
 use crate::{convert, settings};
+pub use options::{Options, image_type};
 pub use sources::Patience;
+pub use watch::ShareWatch;
 
+use options::Runtime;
+use people::Known;
 use ports::Ports;
+use rooms::Rooms;
 use sources::Sources;
 use wishes::Wishes;
 
@@ -52,6 +61,12 @@ pub struct DaemonConfig {
     /// waiting, and how long that may take.
     pub switch_sources: bool,
     pub patience: Patience,
+    /// Where the options stand at the start; they can change.
+    pub options: Options,
+    /// Where the profile picture is kept; `None` keeps it in memory.
+    pub picture_path: Option<PathBuf>,
+    /// When to notice changes in the shared folders.
+    pub share_watch: ShareWatch,
     /// Downloads go to a subfolder of this, named after the remote folder.
     pub download_dir: PathBuf,
     /// Folders to share once sharing exists.
@@ -140,6 +155,13 @@ pub struct Daemon {
     ports: Ports,
     wishes: Wishes,
     sources: Sources,
+    runtime: Runtime,
+    known: Known,
+    rooms: Rooms,
+    /// Other folders are shared now.
+    folders_changed: Notify,
+    /// Ends the connection, to make a new one.
+    restart: Notify,
     searches: Mutex<BTreeMap<u32, SearchEntry>>,
     events: broadcast::Sender<api::Event>,
     started: Instant,
@@ -149,6 +171,8 @@ pub struct Daemon {
 /// Why a session ended.
 enum Ended {
     Relogged,
+    /// On purpose, to connect again.
+    Restarted,
     Failed(String),
 }
 
@@ -163,6 +187,18 @@ fn peer_error(error: RequestError) -> DaemonError {
         RequestError::SessionClosed(_) => DaemonError::NotConnected,
         RequestError::Peer(reason) => DaemonError::Peer(reason),
         RequestError::Timeout(username) => DaemonError::Timeout(username),
+    }
+}
+
+/// Options the way the config file has them.
+fn edited(options: &Options) -> karma_config::edit::Options {
+    karma_config::edit::Options {
+        max_active_downloads: options.max_active_downloads,
+        upload_slots: options.upload_slots,
+        download_limit: options.download_limit,
+        upload_limit: options.upload_limit,
+        listen_port: options.listen_port,
+        description: options.description.clone(),
     }
 }
 
@@ -183,6 +219,11 @@ impl Daemon {
         Arc::new(Self {
             ports: Ports::new(config.port_mapping),
             sources: Sources::new(config.switch_sources),
+            runtime: Runtime::new(config.options.clone(), config.picture_path.clone()),
+            known: Known::default(),
+            rooms: Rooms::default(),
+            folders_changed: Notify::new(),
+            restart: Notify::new(),
             config,
             paths: Mutex::new(paths),
             shares: Mutex::new(Shares {
@@ -206,11 +247,14 @@ impl Daemon {
     /// Starts connecting (and keeps reconnecting) and scanning the shared
     /// folders in the background.
     pub fn spawn(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        self.load_people();
+        self.load_rooms();
         self.rescan.notify_one();
         tokio::spawn(Arc::clone(self).scan_shares());
         tokio::spawn(Arc::clone(self).forward_port());
         tokio::spawn(Arc::clone(self).search_wishes());
         tokio::spawn(Arc::clone(self).watch_sources());
+        tokio::spawn(Arc::clone(self).watch_shares());
         tokio::spawn(Arc::clone(self).run())
     }
 
@@ -331,10 +375,9 @@ impl Daemon {
             let size = sizes
                 .next()
                 .or_else(|| self.size_from_searches(&new.username, &path));
-            let mut directory = lock(&self.paths).download.clone();
-            if let Some(folder) = safe_folder_name(&path) {
-                directory.push(folder);
-            }
+            let directory = lock(&self.paths)
+                .download
+                .join(local_folder(&path, new.root.as_deref()));
             let request = DownloadRequest::new(new.username.clone(), path, directory);
             let get = |id| -> Result<_, DaemonError> {
                 lock(&self.store)
@@ -434,6 +477,7 @@ impl Daemon {
 
     #[must_use]
     pub fn settings(&self) -> api::Settings {
+        let options = self.runtime.options();
         let paths = lock(&self.paths);
         api::Settings {
             download_directory: paths.download.display().to_string(),
@@ -445,6 +489,13 @@ impl Daemon {
             sharing_active: !paths.shares.is_empty(),
             port_mapping: self.ports.is_enabled(),
             switch_sources: self.sources.is_enabled(),
+            max_active_downloads: u32::try_from(options.max_active_downloads).unwrap_or(u32::MAX),
+            upload_slots: u32::try_from(options.upload_slots).unwrap_or(u32::MAX),
+            download_limit: options.download_limit,
+            upload_limit: options.upload_limit,
+            listen_port: options.listen_port,
+            description: options.description,
+            has_picture: self.runtime.has_picture(),
         }
     }
 
@@ -465,6 +516,8 @@ impl Daemon {
             .map(settings::share_dirs)
             .transpose()?;
 
+        let options = self.runtime.options().updated(update)?;
+
         // Save first: if the file can't be written, nothing changes.
         if let Some(config) = &self.config.config_path {
             let saved = |e: karma_config::ConfigError| {
@@ -482,6 +535,11 @@ impl Daemon {
             if let Some(enabled) = update.switch_sources {
                 karma_config::edit::set_switch_sources(config, enabled).map_err(saved)?;
             }
+            let before = self.runtime.options();
+            if options != before {
+                karma_config::edit::set_options(config, &edited(&before), &edited(&options))
+                    .map_err(saved)?;
+            }
         }
         {
             let mut paths = lock(&self.paths);
@@ -491,6 +549,7 @@ impl Daemon {
             if let Some(dirs) = shares {
                 if dirs != paths.shares {
                     self.rescan.notify_one();
+                    self.folders_changed.notify_one();
                 }
                 paths.shares = dirs;
             }
@@ -501,6 +560,7 @@ impl Daemon {
         if let Some(enabled) = update.switch_sources {
             self.sources.set_enabled(enabled);
         }
+        self.set_options(&options);
         let settings = self.settings();
         self.publish(api::Event::Settings(settings.clone()));
         Ok(settings)
@@ -564,7 +624,7 @@ impl Daemon {
                 secs = started.elapsed().as_secs_f32(),
                 "shares scanned"
             );
-            lock(&self.shares).index = Arc::clone(&index);
+            let before = std::mem::replace(&mut lock(&self.shares).index, Arc::clone(&index));
             self.update_shares(|s| {
                 s.scanning = false;
                 s.scanned_files = u64::from(index.file_count());
@@ -573,7 +633,9 @@ impl Daemon {
                 s.size = index.size();
                 s.scanned_at = Some(unix_now());
             });
-            if let Some(client) = lock(&self.client).clone() {
+            if before.folders() != index.folders()
+                && let Some(client) = lock(&self.client).clone()
+            {
                 let _ = client.set_shares(index);
             }
         }
@@ -733,7 +795,9 @@ impl Daemon {
         let mut delay = FIRST_RETRY_DELAY;
         loop {
             self.set_connection(api::Connection::Connecting, None);
-            let started = Client::start(self.config.session.clone(), self.config.client).await;
+            let mut session = self.config.session.clone();
+            session.listen_port = self.runtime.options().listen_port;
+            let started = Client::start(session, self.config.client).await;
             let retry = match started {
                 Ok((client, info, events)) => {
                     delay = FIRST_RETRY_DELAY;
@@ -751,16 +815,23 @@ impl Daemon {
                     self.listening(port, info.own_ip);
                     self.wishes_connected();
                     self.sources.reset();
+                    self.apply_options(&client);
+                    self.apply_people(&client);
+                    self.enter_rooms(&client);
                     self.restore_downloads(&client);
                     let ended = self.pump(events).await;
                     *lock(&self.client) = None;
+                    drop(client);
                     self.end_uploads();
+                    self.forget_presence();
+                    self.rooms_closed();
                     match ended {
                         Ended::Relogged => {
                             warn!("logged out: the account was used elsewhere");
                             self.set_connection(api::Connection::LoggedInElsewhere, None);
                             false
                         }
+                        Ended::Restarted => continue,
                         Ended::Failed(reason) => {
                             warn!(%reason, "disconnected");
                             self.disconnected(reason, Some(delay));
@@ -821,7 +892,14 @@ impl Daemon {
     /// Handles client events until the session ends.
     async fn pump(&self, mut events: mpsc::Receiver<ClientEvent>) -> Ended {
         let mut relogged = false;
-        while let Some(event) = events.recv().await {
+        loop {
+            let event = tokio::select! {
+                event = events.recv() => event,
+                () = self.restart.notified() => return Ended::Restarted,
+            };
+            let Some(event) = event else {
+                break;
+            };
             match event {
                 ClientEvent::Download(update) => {
                     let stored = {
@@ -844,6 +922,9 @@ impl Daemon {
                 }
                 ClientEvent::SearchResult { username, response } => {
                     let search_id = response.token;
+                    if self.is_blocked(&username) {
+                        continue;
+                    }
                     let result = convert::search_result(username, response);
                     if self.on_wish_result(search_id, &result) {
                         continue;
@@ -873,6 +954,19 @@ impl Daemon {
                 ClientEvent::Server(ServerResponse::WishlistInterval(seconds)) => {
                     self.set_wish_interval(seconds);
                 }
+                ClientEvent::Server(
+                    message @ (ServerResponse::WatchUser { .. }
+                    | ServerResponse::UserStatus { .. }
+                    | ServerResponse::UserStats { .. }),
+                ) => self.on_presence(&message),
+                ClientEvent::Server(
+                    message @ (ServerResponse::JoinRoom(_)
+                    | ServerResponse::LeaveRoom { .. }
+                    | ServerResponse::UserJoinedRoom { .. }
+                    | ServerResponse::UserLeftRoom { .. }
+                    | ServerResponse::SayChatroom { .. }
+                    | ServerResponse::RoomList(_)),
+                ) => self.on_room(message),
                 ClientEvent::Server(_) => {}
                 ClientEvent::Closed(error) => {
                     return if relogged {

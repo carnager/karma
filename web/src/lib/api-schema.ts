@@ -222,6 +222,105 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/profile/picture": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Our own picture. */
+        get: operations["profile_picture"];
+        /** Set our picture: a JPEG, PNG, GIF or WebP image of up to 512 KB. */
+        put: operations["set_profile_picture"];
+        post?: never;
+        /** Remove our picture. */
+        delete: operations["remove_profile_picture"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Chat rooms we are in. */
+        get: operations["rooms"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/joined/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A room of ours, with its users and messages. */
+        get: operations["room"];
+        /**
+         * Enter a room, now and after every reconnect. It is made if it does not
+         *     exist.
+         */
+        put: operations["join_room"];
+        /**
+         * Say something in a room. It shows up as an event once the server passes
+         *     it on.
+         */
+        post: operations["say"];
+        /** Leave a room. */
+        delete: operations["leave_room"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/joined/{name}/read": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Mark the messages of a room as read. */
+        post: operations["room_read"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/public": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * All public rooms, biggest first. If the list is old, a newer one is
+         *     asked for, and a `rooms_listed` event tells when it is there.
+         */
+        get: operations["public_rooms"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/searches": {
         parameters: {
             query?: never;
@@ -366,6 +465,40 @@ export interface paths {
         post?: never;
         /** Cancel an upload if it's still going (the user is told), and forget it. */
         delete: operations["remove_upload"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/users": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Buddies, and others we keep something about. */
+        get: operations["known_users"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/users/{username}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Change what we keep about a user: buddy, blocked, preferred, a note. */
+        put: operations["update_user"];
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -637,6 +770,32 @@ export interface components {
             id: number;
             /** @enum {string} */
             type: "wish_removed";
+        } | (components["schemas"]["User"] & {
+            /** @enum {string} */
+            type: "user";
+        }) | (components["schemas"]["Room"] & {
+            /** @enum {string} */
+            type: "room";
+        }) | {
+            room: string;
+            /** @enum {string} */
+            type: "room_left";
+        } | {
+            /** @description Whether it says our name. */
+            mentioned: boolean;
+            message: components["schemas"]["RoomMessage"];
+            room: string;
+            /** @enum {string} */
+            type: "room_message";
+        } | {
+            joined: boolean;
+            room: string;
+            /** @enum {string} */
+            type: "room_user";
+            username: string;
+        } | {
+            /** @enum {string} */
+            type: "rooms_listed";
         } | {
             /** Format: int64 */
             missed: number;
@@ -694,6 +853,11 @@ export interface components {
         NewDownloads: {
             /** @description Remote paths exactly as the user listed them. */
             files: string[];
+            /**
+             * @description A remote folder: the files keep their folders from here on. Without
+             *     it, only the one they're in.
+             */
+            root?: string | null;
             /**
              * @description The files' sizes, in the same order. Not needed for files in search
              *     results; helps finding other sources.
@@ -753,9 +917,46 @@ export interface components {
         };
         /** @enum {string} */
         PortMethod: "upnp" | "nat_pmp";
+        /** @enum {string} */
+        Presence: "offline" | "away" | "online";
         /** @description Downloads removed by a bulk delete. */
         Removed: {
             ids: number[];
+        };
+        /** @description A chat room we're in. */
+        Room: {
+            /** @description False until the server let us in, and while disconnected. */
+            joined: boolean;
+            /** @description Whether someone unread said our name. */
+            mentioned: boolean;
+            name: string;
+            /** Format: int32 */
+            unread: number;
+            /** Format: int32 */
+            users: number;
+        };
+        RoomDetails: {
+            /** @description Since karmad started, oldest first. */
+            messages: components["schemas"]["RoomMessage"][];
+            room: components["schemas"]["Room"];
+            users: string[];
+        };
+        /** @description A public chat room. */
+        RoomInfo: {
+            name: string;
+            /** Format: int32 */
+            users: number;
+        };
+        RoomMessage: {
+            /**
+             * Format: int64
+             * @description Unix time in seconds.
+             */
+            at: number;
+            /** Format: int64 */
+            id: number;
+            text: string;
+            username: string;
         };
         Search: {
             /** @description Files in all answers. */
@@ -798,8 +999,27 @@ export interface components {
          *     the config file.
          */
         Settings: {
+            /** @description What others read about us. */
+            description: string;
             /** @description Absolute path new downloads go to (in a subfolder per remote folder). */
             download_directory: string;
+            /**
+             * Format: int32
+             * @description Total speeds in KB/s; 0 for no limit.
+             */
+            download_limit: number;
+            /** @description Whether we have a picture (`/profile/picture`). */
+            has_picture: boolean;
+            /**
+             * Format: int32
+             * @description Port peers connect to. Changing it connects anew.
+             */
+            listen_port: number;
+            /**
+             * Format: int32
+             * @description Downloads requested at once.
+             */
+            max_active_downloads: number;
             /** @description Whether to have the router forward our port. */
             port_mapping: boolean;
             /** @description Absolute paths of shared folders. */
@@ -811,16 +1031,34 @@ export interface components {
              *     file if their source keeps us waiting.
              */
             switch_sources: boolean;
+            /** Format: int32 */
+            upload_limit: number;
+            /**
+             * Format: int32
+             * @description Uploads running at once.
+             */
+            upload_slots: number;
         };
         /**
          * @description A change to the settings; fields left out stay as they are. Paths must
          *     be absolute or start with `~/`.
          */
         SettingsUpdate: {
+            description?: string | null;
             download_directory?: string | null;
+            /** Format: int32 */
+            download_limit?: number | null;
+            /** Format: int32 */
+            listen_port?: number | null;
+            /** Format: int32 */
+            max_active_downloads?: number | null;
             port_mapping?: boolean | null;
             share_directories?: string[] | null;
             switch_sources?: boolean | null;
+            /** Format: int32 */
+            upload_limit?: number | null;
+            /** Format: int32 */
+            upload_slots?: number | null;
         };
         /** @description What we share, and whether the shared folders are being scanned. */
         ShareStatus: {
@@ -934,6 +1172,22 @@ export interface components {
             /** @enum {string} */
             state: "cancelled";
         };
+        /** @description A user we keep something about. */
+        User: {
+            /** @description Sees nothing of our shares, gets nothing, and isn't heard. */
+            blocked: boolean;
+            /** @description Listed, and watched for coming and going. */
+            buddy: boolean;
+            /** Format: int32 */
+            files?: number | null;
+            note: string;
+            /** @description Their uploads come first. */
+            preferred: boolean;
+            presence?: null | components["schemas"]["Presence"];
+            /** Format: int32 */
+            upload_speed?: number | null;
+            username: string;
+        };
         /** @description What a user tells about themselves. */
         UserInfo: {
             description: string;
@@ -949,6 +1203,13 @@ export interface components {
             /** Format: int32 */
             upload_slots: number;
             username: string;
+        };
+        /** @description A change to what we keep about a user; fields left out stay as they are. */
+        UserUpdate: {
+            blocked?: boolean | null;
+            buddy?: boolean | null;
+            note?: string | null;
+            preferred?: boolean | null;
         };
         /** @description A search repeated in the background. */
         Wish: {
@@ -1400,6 +1661,296 @@ export interface operations {
             };
         };
     };
+    profile_picture: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description the image */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/*": unknown;
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    set_profile_picture: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/octet-stream": number[];
+            };
+        };
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    remove_profile_picture: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    rooms: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Room"][];
+                };
+            };
+        };
+    };
+    room: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomDetails"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    join_room: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Room"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description not connected */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    say: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewMessage"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description not in the room yet */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description not connected */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    leave_room: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    room_read: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    public_rooms: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomInfo"][];
+                };
+            };
+        };
+    };
     list_searches: {
         parameters: {
             query?: never;
@@ -1676,6 +2227,58 @@ export interface operations {
                 content?: never;
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    known_users: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["User"][];
+                };
+            };
+        };
+    };
+    update_user: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                username: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UserUpdate"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["User"];
+                };
+            };
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };

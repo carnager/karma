@@ -14,7 +14,7 @@ pub mod ui;
 
 use std::sync::Arc;
 
-pub use daemon::{Daemon, DaemonConfig, DaemonError, Patience};
+pub use daemon::{Daemon, DaemonConfig, DaemonError, Options, Patience, ShareWatch, image_type};
 
 /// The whole HTTP app: the API under `/api/v1` and the web UI everywhere
 /// else.

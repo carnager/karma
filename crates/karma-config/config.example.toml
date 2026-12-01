@@ -25,6 +25,10 @@ password = "your-password"
 # set up by hand are left alone. Turn it off to do it yourself.
 # port_mapping = true
 
+# Total speed of downloads and uploads in KB/s; 0 for no limit.
+# download_limit = 0
+# upload_limit = 0
+
 # Open peer connections at most. Searches open thousands; beyond this limit
 # the least recently used idle ones are closed.
 # max_peer_connections = 500
@@ -47,6 +51,15 @@ password = "your-password"
 
 # Uploads running at once (one per user at a time).
 # upload_slots = 2
+
+# Whether to notice changes in the shared folders as they happen, and how
+# often to scan them in any case (0 for never): not every file system tells.
+# watch = true
+# rescan_minutes = 60
+
+[profile]
+# What others read about you. A picture can be set in the web UI.
+# description = "Be patient, I have few slots."
 
 [api]
 # Where karmad's HTTP API (and later the web UI) listens. Keep it on
