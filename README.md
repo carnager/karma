@@ -84,7 +84,7 @@ is public.
 
 | Route | |
 |---|---|
-| `GET /status` | account, connection state, listen port |
+| `GET /status` | account, connection state, listen port, whether searches reach us |
 | `POST /connect` | reconnect now (e.g. after the account was used elsewhere) |
 | `GET/POST /searches`, `GET/DELETE /searches/{id}` | searches and their results |
 | `GET/POST /downloads`, `DELETE /downloads/{id}` | the download queue |
@@ -156,8 +156,8 @@ scripts that generate usernames; use one fixed account.
 4. ~~Downloads: queueing, transfer negotiation, resume, persistent queue,
    limits~~
 5. ~~`karmad` with REST + WebSocket events + OpenAPI, web UI (Search, Transfers, Browse)~~
-6. Sharing: ~~index and browsing, uploads~~, answering searches (distributed
-   network), UPnP/NAT-PMP
+6. Sharing: ~~index and browsing, uploads, answering searches (distributed
+   network, as a leaf)~~, UPnP/NAT-PMP
 7. Chat, rooms, browse, wishlists
 8. Native client on `karma-client`
 

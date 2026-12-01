@@ -592,6 +592,11 @@ export interface components {
         Status: {
             connection: components["schemas"]["Connection"];
             /**
+             * @description Whether searches reach us, so others can find our shares. It can take
+             *     a few minutes after connecting.
+             */
+            findable: boolean;
+            /**
              * Format: int32
              * @description Port peers connect to, while connected.
              */

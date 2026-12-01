@@ -1,0 +1,309 @@
+//! Finding shared files the way Soulseek searches work: every word of the
+//! query has to appear as a word in the file's virtual path.
+
+use std::collections::{HashMap, HashSet};
+
+use karma_proto::peer::FileEntry;
+
+use crate::ShareIndex;
+
+/// Queries shorter than this (in bytes) match too much to be meant.
+const MIN_QUERY: usize = 3;
+
+/// Which files each word appears in. Files are numbered in share order.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WordIndex {
+    /// Ascending file numbers per word.
+    words: HashMap<Box<str>, Vec<u32>>,
+    /// File number → (folder, file) position.
+    files: Vec<(u32, u32)>,
+}
+
+impl WordIndex {
+    pub(crate) fn build(index: &ShareIndex) -> Self {
+        let mut built = Self::default();
+        for (folder_number, folder) in index.folders().iter().enumerate() {
+            let folder_words: HashSet<String> = words(&folder.path).collect();
+            for (file_number, file) in folder.files.iter().enumerate() {
+                let (Ok(folder_number), Ok(file_number), Ok(number)) = (
+                    u32::try_from(folder_number),
+                    u32::try_from(file_number),
+                    u32::try_from(built.files.len()),
+                ) else {
+                    return built; // four billion files
+                };
+                built.files.push((folder_number, file_number));
+                let mut file_words: HashSet<String> = words(&file.name).collect();
+                file_words.extend(folder_words.iter().cloned());
+                for word in file_words {
+                    built
+                        .words
+                        .entry(word.into_boxed_str())
+                        .or_default()
+                        .push(number);
+                }
+            }
+        }
+        built
+    }
+
+    /// Files with a word that ends in `ending`.
+    fn ending_in(&self, ending: &str) -> Vec<u32> {
+        let mut found: Vec<u32> = self
+            .words
+            .iter()
+            .filter(|(word, _)| word.ends_with(ending))
+            .flat_map(|(_, files)| files.iter().copied())
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+}
+
+/// A parsed search query.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Query {
+    included: HashSet<String>,
+    /// From `-word`.
+    excluded: HashSet<String>,
+    /// From `*ending`: a word may start with anything.
+    endings: HashSet<String>,
+}
+
+impl Query {
+    fn parse(query: &str) -> Self {
+        let mut parsed = Self::default();
+        for term in query.split_whitespace() {
+            if let Some(term) = term.strip_prefix('-') {
+                parsed.excluded.extend(words(term));
+            } else if let Some(term) = term.strip_prefix('*') {
+                let mut parts = words(term);
+                // Only the first word of "*foo-bar" is cut off.
+                parsed.endings.extend(parts.next());
+                parsed.included.extend(parts);
+            } else {
+                parsed.included.extend(words(term));
+            }
+        }
+        parsed
+    }
+}
+
+/// The lowercase words of a path or query. Everything but letters and digits
+/// separates words; combining marks belong to the letter before them.
+fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| !c.is_alphanumeric() && !('\u{300}'..='\u{36f}').contains(&c))
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+}
+
+impl ShareIndex {
+    /// Files matching a search, with full virtual paths, at most `limit`.
+    /// Paths containing one of the `forbidden` phrases (lowercase) are left
+    /// out: the server doesn't want them on the search network.
+    #[must_use]
+    pub fn search(&self, query: &str, forbidden: &[String], limit: usize) -> Vec<FileEntry> {
+        if query.trim().len() < MIN_QUERY {
+            return Vec::new();
+        }
+        let query = Query::parse(query);
+        let mut required: Vec<&[u32]> = Vec::new();
+        for word in &query.included {
+            match self.words.words.get(word.as_str()) {
+                Some(files) => required.push(files),
+                None => return Vec::new(),
+            }
+        }
+        let endings: Vec<Vec<u32>> = query
+            .endings
+            .iter()
+            .map(|ending| self.words.ending_in(ending))
+            .collect();
+        required.extend(endings.iter().map(Vec::as_slice));
+        // The rarest word leaves the least to check.
+        required.sort_by_key(|files| files.len());
+        let Some((rarest, others)) = required.split_first() else {
+            return Vec::new();
+        };
+        let excluded: Vec<&[u32]> = query
+            .excluded
+            .iter()
+            .filter_map(|word| self.words.words.get(word.as_str()).map(Vec::as_slice))
+            .collect();
+
+        rarest
+            .iter()
+            .filter(|file| others.iter().all(|o| o.binary_search(file).is_ok()))
+            .filter(|file| excluded.iter().all(|e| e.binary_search(file).is_err()))
+            .map(|&file| {
+                let (folder, file) = self.words.files[file as usize];
+                let folder = &self.folders[folder as usize];
+                let file = &folder.files[file as usize];
+                FileEntry {
+                    name: format!("{}\\{}", folder.path, file.name),
+                    size: file.size,
+                    attributes: file.attributes,
+                }
+            })
+            .filter(|entry| {
+                forbidden.is_empty() || {
+                    let path = entry.name.to_lowercase();
+                    !forbidden.iter().any(|phrase| path.contains(phrase))
+                }
+            })
+            .take(limit)
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{IndexedFile, IndexedFolder};
+    use karma_proto::peer::FileAttributes;
+    use std::path::PathBuf;
+
+    const NONE: [&str; 0] = [];
+
+    fn index(folders: &[(&str, &[&str])]) -> ShareIndex {
+        ShareIndex::from_folders(folders.iter().map(|(path, files)| {
+            IndexedFolder {
+                path: (*path).to_owned(),
+                files: files
+                    .iter()
+                    .map(|name| IndexedFile {
+                        name: (*name).to_owned(),
+                        size: 1,
+                        attributes: FileAttributes::default(),
+                        local: PathBuf::new(),
+                    })
+                    .collect(),
+            }
+        }))
+    }
+
+    fn sample() -> ShareIndex {
+        index(&[
+            (
+                "Music\\Marlow Quay\\2019 - Harbour Lights",
+                &["01 - Harbour Lights.flac", "02 - Salt.flac", "cover.jpg"],
+            ),
+            ("Music\\Marlow Quay\\Live", &["Salt (live).mp3"]),
+            ("Music\\Björk_Héros", &["Don't Stop.mp3"]),
+        ])
+    }
+
+    fn search(query: &str) -> Vec<String> {
+        sample()
+            .search(query, &[], 100)
+            .into_iter()
+            .map(|f| f.name)
+            .collect()
+    }
+
+    #[test]
+    fn every_word_must_match_somewhere_in_the_path() {
+        assert_eq!(
+            search("marlow SALT"),
+            [
+                "Music\\Marlow Quay\\2019 - Harbour Lights\\02 - Salt.flac",
+                "Music\\Marlow Quay\\Live\\Salt (live).mp3",
+            ]
+        );
+        assert_eq!(search("salt flac").len(), 1);
+        assert_eq!(search("marlow nothing"), NONE);
+        // Whole words only.
+        assert_eq!(search("marl quay"), NONE);
+    }
+
+    #[test]
+    fn punctuation_separates_words() {
+        assert_eq!(search("bjÖrk").len(), 1);
+        assert_eq!(search("don't").len(), 1);
+        assert_eq!(search("\"harbour-lights\" 2019").len(), 3);
+    }
+
+    #[test]
+    fn excluded_words() {
+        assert_eq!(
+            search("salt -live"),
+            ["Music\\Marlow Quay\\2019 - Harbour Lights\\02 - Salt.flac"]
+        );
+        // Only exclusions would match nearly everything.
+        assert_eq!(search("-live"), NONE);
+        // A dash on its own excludes nothing.
+        assert_eq!(search("marlow - salt").len(), 2);
+    }
+
+    #[test]
+    fn endings() {
+        assert_eq!(search("*arlow salt").len(), 2);
+        assert_eq!(search("*marlo salt"), NONE);
+        assert_eq!(search("* "), NONE);
+    }
+
+    #[test]
+    fn short_queries_and_limits() {
+        assert_eq!(search("0"), NONE);
+        assert_eq!(search(""), NONE);
+        assert_eq!(sample().search("music", &[], 2).len(), 2);
+    }
+
+    #[test]
+    fn forbidden_phrases_are_left_out() {
+        let forbidden = ["quay\\live".to_owned()];
+        let found = sample().search("salt", &forbidden, 100);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].name.contains("Harbour"));
+    }
+
+    #[test]
+    fn results_resolve() {
+        let index = sample();
+        for file in index.search("marlow", &[], 100) {
+            assert!(index.resolve(&file.name).is_some(), "{}", file.name);
+        }
+    }
+
+    #[test]
+    fn empty_index() {
+        assert_eq!(ShareIndex::empty().search("marlow", &[], 10), []);
+    }
+
+    #[test]
+    #[ignore = "a benchmark: cargo test --release -p karma-shares -- --ignored --nocapture"]
+    fn big_library() {
+        let folders: Vec<IndexedFolder> = (0..20_000)
+            .map(|f| IndexedFolder {
+                path: format!("Music\\Artist {}\\{} - Album {f}", f % 3000, 1960 + f % 60),
+                files: (0..12)
+                    .map(|i| IndexedFile {
+                        name: format!("{i:02} - Track number{} title{}.flac", f * i % 7919, i),
+                        size: 1,
+                        attributes: FileAttributes::default(),
+                        local: PathBuf::new(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        let index = ShareIndex::from_folders(folders.into_iter());
+        println!(
+            "{} files indexed in {:?}",
+            index.file_count(),
+            start.elapsed()
+        );
+        for query in [
+            "artist 12 flac",
+            "music track flac",
+            "artist nosuchword",
+            "*umber77 track",
+            "flac -flac",
+        ] {
+            let start = std::time::Instant::now();
+            let found = index.search(query, &["forbidden".to_owned()], 300).len();
+            println!("{query:?}: {found} in {:?}", start.elapsed());
+        }
+    }
+}

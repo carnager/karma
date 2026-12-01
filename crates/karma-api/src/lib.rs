@@ -23,6 +23,9 @@ pub struct Status {
     pub connection: Connection,
     /// Port peers connect to, while connected.
     pub listen_port: Option<u16>,
+    /// Whether searches reach us, so others can find our shares. It can take
+    /// a few minutes after connecting.
+    pub findable: bool,
     pub uptime_secs: u64,
 }
 

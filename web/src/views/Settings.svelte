@@ -91,6 +91,14 @@
           <p class="mt-0.5 flex items-center gap-2 text-[13px] text-muted">
             <span class="size-2 shrink-0 rounded-full {connection.dot}"></span>{connection.text}
           </p>
+          {#if status.connection.state === "connected" && settings?.sharing_active}
+            <p class="mt-0.5 flex items-center gap-2 text-[13px] text-muted">
+              <span class="size-2 shrink-0 rounded-full {status.findable ? 'bg-ok' : 'bg-warn animate-pulse'}"></span>
+              {status.findable
+                ? "Others can find your shares by searching"
+                : "Joining the search network; others can't find your shares yet"}
+            </p>
+          {/if}
         </div>
         {#if connection.canReconnect}
           <button class="btn-outline" onclick={() => karma.reconnect()}>

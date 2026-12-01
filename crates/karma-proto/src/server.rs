@@ -619,7 +619,8 @@ impl ServerResponse {
             code::CHECK_PRIVILEGES => Self::CheckPrivileges(r.u32()?),
             code::EMBEDDED_MESSAGE => Self::EmbeddedMessage {
                 code: r.u8()?,
-                payload: r.bytes()?.to_vec(),
+                // The rest of the frame, without a length of its own.
+                payload: payload[1..].to_vec(),
             },
             code::POSSIBLE_PARENTS => Self::PossibleParents(r.list(|r| {
                 Ok(PossibleParent {

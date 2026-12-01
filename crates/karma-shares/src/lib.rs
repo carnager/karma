@@ -7,6 +7,7 @@
 //! outside the shares.
 
 pub mod audio;
+mod search;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -68,6 +69,7 @@ pub struct ShareIndex {
     /// Virtual file path → (folder, file) position.
     by_path: HashMap<String, (usize, usize)>,
     size: u64,
+    words: search::WordIndex,
 }
 
 impl ShareIndex {
@@ -132,11 +134,14 @@ impl ShareIndex {
                 by_path.insert(format!("{}\\{}", folder.path, file.name), (fi, i));
             }
         }
-        Self {
+        let mut index = Self {
             folders,
             by_path,
             size,
-        }
+            words: search::WordIndex::default(),
+        };
+        index.words = search::WordIndex::build(&index);
+        index
     }
 
     /// Folders that contain files.

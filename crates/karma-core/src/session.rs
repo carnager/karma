@@ -19,6 +19,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tracing::debug;
 
+use crate::client::distributed::no_parent;
 use crate::listener::{self, Handshake};
 use crate::{LoginInfo, ServerConnection, ServerError, peer};
 
@@ -139,9 +140,9 @@ impl Session {
         let info = server
             .login(&config.username, config.password, config.login_timeout)
             .await?;
-        // Until we share files and serve the distributed network, tell the
-        // server so: no shares, and no place in the search tree.
-        for req in [
+        // We start with nothing shared and no place in the search network;
+        // the client takes it from there.
+        let announcements = [
             ServerRequest::SetWaitPort {
                 port: u32::from(listen_port),
             },
@@ -152,10 +153,9 @@ impl Session {
                 folders: 0,
                 files: 0,
             },
-            ServerRequest::HaveNoParent { no_parent: true },
-            ServerRequest::AcceptChildren { accept: false },
-        ] {
-            server.send(&req).await?;
+        ];
+        for req in announcements.iter().chain(&no_parent(&config.username)) {
+            server.send(req).await?;
         }
 
         let (handshake_tx, handshake_rx) = mpsc::channel(64);

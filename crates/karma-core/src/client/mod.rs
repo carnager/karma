@@ -5,6 +5,7 @@
 //! cheap handle to it. Everything that happens is reported as a
 //! [`ClientEvent`].
 
+pub(crate) mod distributed;
 pub mod download;
 pub mod uploads;
 
@@ -17,7 +18,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
-use karma_proto::peer::{PeerMessage, SearchResponse, SharedFileList, TransferDirection, UserInfo};
+use karma_proto::distributed::DistributedSearch;
+use karma_proto::peer::{
+    FileEntry, PeerMessage, SearchResponse, SharedFileList, TransferDirection, UserInfo,
+};
 use karma_proto::server::{ServerRequest, ServerResponse};
 use karma_proto::types::{ConnectionType, UserStatus};
 use karma_shares::ShareIndex;
@@ -54,7 +58,7 @@ pub struct ClientConfig {
     /// Downloads requested from peers at once; the rest wait locally.
     pub max_active_downloads: usize,
     /// Open peer message connections. Beyond this, the least recently used
-    /// connection without a download in flight is closed.
+    /// connection nothing depends on is closed.
     pub max_peer_connections: usize,
     /// Files reported per search; later results are dropped.
     pub max_search_results: usize,
@@ -165,6 +169,11 @@ pub enum ClientEvent {
     },
     Download(DownloadUpdate),
     Upload(UploadUpdate),
+    /// We joined the network that carries searches, or lost our place in it.
+    /// Others only find our shares while we're part of it.
+    SearchNetwork {
+        joined: bool,
+    },
     /// A server message nothing in the client handles.
     Server(ServerResponse),
     /// The server connection ended; no further events follow.
@@ -232,6 +241,11 @@ impl Client {
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (event_tx, events) = mpsc::channel(1024);
         let (internal_tx, internal_rx) = mpsc::unbounded_channel();
+        // The server knows our average upload speed from earlier sessions.
+        let _ = session.send(ServerRequest::GetUserStats {
+            username: session.username().to_owned(),
+        });
+        let distributed = distributed::Distributed::new(internal_tx.clone());
         let actor = Actor {
             config,
             session: session.clone(),
@@ -253,6 +267,7 @@ impl Client {
             shares: Arc::new(ShareIndex::empty()),
             listing: Listing::Ready(Arc::new(empty_listing())),
             uploads: uploads::Uploads::default(),
+            distributed,
         };
         tokio::spawn(actor.run());
         let client = Self {
@@ -391,7 +406,6 @@ enum Internal {
     Retry {
         id: DownloadId,
     },
-    /// The compressed share listing for `generation` is ready.
     UploadProgress {
         id: UploadId,
         bytes: u64,
@@ -405,9 +419,21 @@ enum Internal {
         id: UploadId,
         token: u32,
     },
+    /// The compressed share listing for `generation` is ready.
     ListingReady {
         generation: u64,
         payload: Arc<Vec<u8>>,
+    },
+    /// Something from a (possible) parent in the distributed network.
+    Parent {
+        username: String,
+        id: u64,
+        event: distributed::ParentEvent,
+    },
+    /// Someone's search matches our shares.
+    SearchMatched {
+        search: DistributedSearch,
+        files: Vec<FileEntry>,
     },
     FileTimeout {
         id: DownloadId,
@@ -477,6 +503,7 @@ struct Actor {
     shares: Arc<ShareIndex>,
     listing: Listing,
     uploads: uploads::Uploads,
+    distributed: distributed::Distributed,
 }
 
 /// Our share listing, compressed once per index for every browse.
@@ -525,6 +552,36 @@ impl Actor {
     async fn on_session(&mut self, event: SessionEvent) {
         match event {
             SessionEvent::Server(msg) => {
+                match msg {
+                    ServerResponse::PossibleParents(parents) => {
+                        return self.on_possible_parents(parents);
+                    }
+                    ServerResponse::EmbeddedMessage { code, payload } => {
+                        return self.on_embedded(code, &payload).await;
+                    }
+                    ServerResponse::FileSearch {
+                        username,
+                        token,
+                        query,
+                    } => {
+                        return self.match_search(DistributedSearch {
+                            username,
+                            token,
+                            query,
+                        });
+                    }
+                    ServerResponse::ResetDistributed => return self.reset_distributed().await,
+                    ServerResponse::ExcludedSearchPhrases(phrases) => {
+                        return self.set_forbidden_phrases(phrases);
+                    }
+                    ServerResponse::UserStats {
+                        ref username,
+                        stats,
+                    } if username == self.session.username() => {
+                        self.uploads.speed = stats.upload_speed;
+                    }
+                    _ => {}
+                }
                 match &msg {
                     ServerResponse::WatchUser {
                         username,
@@ -561,7 +618,8 @@ impl Actor {
                         }
                     });
                 }
-                // We don't take part in the distributed network yet.
+                // Users who'd like us as their parent in the distributed
+                // network; we told the server we don't accept any.
                 _ => debug!(peer = peer.username, kind = ?peer.kind, "dropping connection"),
             },
             SessionEvent::Closed(_) => unreachable!("handled in run"),
@@ -765,6 +823,12 @@ impl Actor {
                     self.queue_changed = true;
                 }
             }
+            Internal::Parent {
+                username,
+                id,
+                event,
+            } => self.on_parent(username, id, event).await,
+            Internal::SearchMatched { search, files } => self.answer_search(&search, files),
             Internal::UploadProgress { id, bytes } => self.on_upload_progress(id, bytes).await,
             Internal::UploadFinished { id, result } => self.on_upload_finished(id, result).await,
             Internal::UploadOfferTimeout { id, token } => {
@@ -824,7 +888,10 @@ impl Actor {
                 DownloadState::Waiting
             }
             ConnectFailure::Offline => {
-                self.offline.insert(username.clone());
+                // Only watched users are reported when they come back.
+                if self.watched.contains(&username) {
+                    self.offline.insert(username.clone());
+                }
                 DownloadState::Offline
             }
             ConnectFailure::Failed(reason) => {
@@ -1203,11 +1270,16 @@ impl Actor {
         });
     }
 
-    /// Whether `username` has a download that needs its connection.
+    /// Whether something is going on with `username` that needs its
+    /// connection.
     fn needs_link(&self, username: &str) -> bool {
-        self.downloads
-            .values()
-            .any(|d| d.username == username && d.state.is_active())
+        awaited(&self.browses, username)
+            || awaited(&self.infos, username)
+            || self.uploads.awaits_reply(username)
+            || self
+                .downloads
+                .values()
+                .any(|d| d.username == username && d.state.is_active())
     }
 
     /// Frees a connection slot for `username` if we're at the limit, by
@@ -1316,6 +1388,13 @@ fn add_waiter<T>(
     waiters.retain(|w| !w.is_closed());
     waiters.push(reply);
     waiters.len() == 1
+}
+
+/// Whether someone still waits for an answer from `username`.
+fn awaited<T>(waiting: &HashMap<String, Vec<oneshot::Sender<T>>>, username: &str) -> bool {
+    waiting
+        .get(username)
+        .is_some_and(|waiters| waiters.iter().any(|w| !w.is_closed()))
 }
 
 /// Hands `answer` to everyone waiting for `username`.

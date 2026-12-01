@@ -5,6 +5,7 @@
 //!
 //! Reference: the Nicotine+ protocol documentation (`doc/SLSKPROTOCOL.md`).
 
+pub mod distributed;
 mod error;
 pub mod frame;
 pub mod peer;

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -116,6 +117,8 @@ pub struct Daemon {
     store: Mutex<Store>,
     client: Mutex<Option<Client>>,
     connection: Mutex<(api::Connection, Option<u16>)>,
+    /// Whether we're part of the network that carries searches.
+    findable: AtomicBool,
     searches: Mutex<BTreeMap<u32, SearchEntry>>,
     events: broadcast::Sender<api::Event>,
     started: Instant,
@@ -168,6 +171,7 @@ impl Daemon {
             store: Mutex::new(store),
             client: Mutex::new(None),
             connection: Mutex::new((api::Connection::Connecting, None)),
+            findable: AtomicBool::new(false),
             searches: Mutex::new(BTreeMap::new()),
             events,
             started: Instant::now(),
@@ -196,6 +200,7 @@ impl Daemon {
             server: self.config.session.server.clone(),
             connection,
             listen_port,
+            findable: self.findable.load(Ordering::Relaxed),
             uptime_secs: self.started.elapsed().as_secs(),
         }
     }
@@ -217,6 +222,8 @@ impl Daemon {
 
     fn set_connection(&self, connection: api::Connection, listen_port: Option<u16>) {
         *lock(&self.connection) = (connection, listen_port);
+        // Every connection has to join the search network anew.
+        self.findable.store(false, Ordering::Relaxed);
         self.publish(api::Event::Status(self.status()));
     }
 
@@ -779,6 +786,10 @@ impl Daemon {
                     self.publish(api::Event::SearchResult { search_id, result });
                 }
                 ClientEvent::Upload(update) => self.on_upload(update),
+                ClientEvent::SearchNetwork { joined } => {
+                    self.findable.store(joined, Ordering::Relaxed);
+                    self.publish(api::Event::Status(self.status()));
+                }
                 ClientEvent::Server(ServerResponse::Relogged) => relogged = true,
                 ClientEvent::Server(_) => {}
                 ClientEvent::Closed(error) => {

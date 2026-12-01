@@ -99,6 +99,17 @@ pub(super) struct Uploads {
     next_id: UploadId,
     /// An upload was queued or freed a slot, so another may start.
     pub(super) changed: bool,
+    /// Our average upload speed in bytes per second, as the server has it.
+    pub(super) speed: u32,
+}
+
+impl Uploads {
+    /// Whether we offered `username` a file and wait for the answer.
+    pub(super) fn awaits_reply(&self, username: &str) -> bool {
+        self.list
+            .values()
+            .any(|u| u.username == username && matches!(u.state, UploadState::Starting { .. }))
+    }
 }
 
 impl Actor {
@@ -349,6 +360,10 @@ impl Actor {
             Ok(speed) => {
                 // Feeds the speed shown to others in search results.
                 let _ = self.session.send(ServerRequest::SendUploadSpeed { speed });
+                // The server averages; ask for the result.
+                let _ = self.session.send(ServerRequest::GetUserStats {
+                    username: self.session.username().to_owned(),
+                });
                 self.set_upload_state(id, UploadState::Completed { size })
                     .await;
             }
