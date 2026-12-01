@@ -51,7 +51,7 @@ pub(super) struct Distributed {
     next_link: u64,
     /// The server sends us searches itself.
     from_server: bool,
-    /// Phrases (lowercase) the server doesn't want in answers.
+    /// Phrases (folded) the server doesn't want in answers.
     forbidden: Arc<[String]>,
     matcher: SyncSender<MatchJob>,
 }
@@ -305,7 +305,7 @@ impl Actor {
             .into_iter()
             // An empty phrase is in every path.
             .filter(|p| !p.trim().is_empty())
-            .map(|p| p.to_lowercase())
+            .map(|p| karma_shares::fold(&p))
             .collect();
     }
 

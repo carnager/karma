@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use karma_proto::peer::FileEntry;
+use unicode_normalization::UnicodeNormalization;
 
 use crate::ShareIndex;
 
@@ -90,17 +91,67 @@ impl Query {
     }
 }
 
-/// The lowercase words of a path or query. Everything but letters and digits
+fn is_combining_mark(c: char) -> bool {
+    ('\u{300}'..='\u{36f}').contains(&c)
+}
+
+/// Text in the form it's compared in: lowercase, without the accents of
+/// Latin and Greek letters, so "Björk", "bjork" and a "Björk" whose dots are
+/// a character of their own (as macOS writes it) are the same.
+#[must_use]
+pub fn fold(text: &str) -> String {
+    let text = text.to_lowercase();
+    if text.is_ascii() {
+        return text;
+    }
+    let mut folded = String::with_capacity(text.len());
+    let mut base = ' ';
+    for c in text.nfkd() {
+        if is_combining_mark(c) {
+            // Elsewhere marks make letters of their own, like the Cyrillic
+            // й; only ё is commonly written without.
+            if base < '\u{400}' || (base == 'е' && c == '\u{308}') {
+                continue;
+            }
+            folded.push(c);
+            continue;
+        }
+        base = c;
+        // Letters that don't decompose, and what people type instead.
+        match c {
+            'ß' => folded.push_str("ss"),
+            'æ' => folded.push_str("ae"),
+            'œ' => folded.push_str("oe"),
+            'þ' => folded.push_str("th"),
+            'ø' => folded.push('o'),
+            'ł' => folded.push('l'),
+            'đ' | 'ð' => folded.push('d'),
+            'ħ' => folded.push('h'),
+            'ı' => folded.push('i'),
+            // The sigma at the end of words.
+            'ς' => folded.push('σ'),
+            c => folded.push(c),
+        }
+    }
+    // Put together again what keeps its marks.
+    folded.nfc().collect()
+}
+
+/// The folded words of a path or query. Everything but letters and digits
 /// separates words; combining marks belong to the letter before them.
-fn words(text: &str) -> impl Iterator<Item = String> + '_ {
-    text.split(|c: char| !c.is_alphanumeric() && !('\u{300}'..='\u{36f}').contains(&c))
+fn words(text: &str) -> impl Iterator<Item = String> {
+    let folded = fold(text);
+    let words: Vec<String> = folded
+        .split(|c: char| !c.is_alphanumeric() && !is_combining_mark(c))
         .filter(|word| !word.is_empty())
-        .map(str::to_lowercase)
+        .map(str::to_owned)
+        .collect();
+    words.into_iter()
 }
 
 impl ShareIndex {
     /// Files matching a search, with full virtual paths, at most `limit`.
-    /// Paths containing one of the `forbidden` phrases (lowercase) are left
+    /// Paths containing one of the `forbidden` phrases ([`fold`]ed) are left
     /// out: the server doesn't want them on the search network.
     #[must_use]
     pub fn search(&self, query: &str, forbidden: &[String], limit: usize) -> Vec<FileEntry> {
@@ -148,7 +199,7 @@ impl ShareIndex {
             })
             .filter(|entry| {
                 forbidden.is_empty() || {
-                    let path = entry.name.to_lowercase();
+                    let path = fold(&entry.name);
                     !forbidden.iter().any(|phrase| path.contains(phrase))
                 }
             })
@@ -222,6 +273,39 @@ mod tests {
         assert_eq!(search("bjÖrk").len(), 1);
         assert_eq!(search("don't").len(), 1);
         assert_eq!(search("\"harbour-lights\" 2019").len(), 3);
+    }
+
+    #[test]
+    fn accents_do_not_matter() {
+        assert_eq!(search("bjork heros").len(), 1);
+        assert_eq!(search("BJÖRK héros").len(), 1);
+        // Accents as characters of their own, as macOS writes them.
+        assert_eq!(search("Bjo\u{308}rk").len(), 1);
+        assert_eq!(search("sält").len(), 2);
+        assert_eq!(search("*örk").len(), 1);
+        assert_eq!(search("bjork -heros"), NONE);
+    }
+
+    #[test]
+    fn folding() {
+        for (text, folded) in [
+            ("Sigur Rós", "sigur ros"),
+            ("Motörhead", "motorhead"),
+            ("Straße", "strasse"),
+            ("Mø Łódź Ægir", "mo lodz aegir"),
+            ("İstanbul", "istanbul"),
+            ("Ὀδυσσεύς", "οδυσσευσ"),
+            ("Ёлка", "елка"),
+            // Letters of their own, not accented ones.
+            ("мой", "мой"),
+            ("가나다", "가나다"),
+            ("がぎぐ", "がぎぐ"),
+        ] {
+            assert_eq!(fold(text), folded);
+        }
+        // Japanese and Cyrillic compare the same however they are encoded.
+        assert_eq!(fold("か\u{3099}"), "が");
+        assert_eq!(fold("и\u{306}"), "й");
     }
 
     #[test]

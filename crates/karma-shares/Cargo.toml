@@ -10,6 +10,7 @@ rust-version.workspace = true
 karma-proto.workspace = true
 lofty.workspace = true
 tracing.workspace = true
+unicode-normalization.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

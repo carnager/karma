@@ -3,7 +3,7 @@
   import Empty from "../components/Empty.svelte";
   import Icon from "../components/Icon.svelte";
   import QualityBadge from "../components/QualityBadge.svelte";
-  import { basename, bytes, displayPath, dirname, duration, folderName, isAudio, plural, quality } from "../lib/format";
+  import { basename, bytes, displayPath, dirname, duration, fold, folderName, isAudio, plural, quality } from "../lib/format";
   import { shareTree, type TreeNode } from "../lib/group";
   import { karma } from "../lib/store.svelte";
   import type { Folder, Shares, UserInfo } from "../lib/types";
@@ -121,10 +121,10 @@
 
   const matches = $derived.by(() => {
     if (!shares) return [];
-    const words = filter.toLowerCase().split(/\s+/).filter(Boolean);
+    const words = fold(filter).split(/\s+/).filter(Boolean);
     if (!words.length) return shares.folders;
     return shares.folders.filter((f) => {
-      const haystack = `${f.path} ${f.files.map((x) => basename(x.path)).join(" ")}`.toLowerCase();
+      const haystack = fold(`${f.path} ${f.files.map((x) => basename(x.path)).join(" ")}`);
       return words.every((w) => haystack.includes(w));
     });
   });

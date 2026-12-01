@@ -25,6 +25,27 @@ export function duration(seconds: number | null | undefined): string {
   return `${h ? `${h}:` : ""}${mm}:${String(s).padStart(2, "0")}`;
 }
 
+/** Text for comparing: lowercase, and "Björk" equals "bjork". */
+export function fold(text: string): string {
+  return text
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/([\u0000-\u03ff])[\u0300-\u036f]+/g, "$1")
+    .normalize("NFC")
+    .replace(/[ßæœøłđðı]/g, (c) => LETTERS[c] ?? c);
+}
+
+const LETTERS: Record<string, string> = {
+  ß: "ss",
+  æ: "ae",
+  œ: "oe",
+  ø: "o",
+  ł: "l",
+  đ: "d",
+  ð: "d",
+  ı: "i",
+};
+
 /** Seconds left, roughly: "12 s", "3 min", "1 h 20 min". */
 export function eta(seconds: number): string {
   if (seconds < 60) return `${Math.max(1, Math.round(seconds))} s`;

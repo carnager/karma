@@ -2,7 +2,7 @@
   import Empty from "../components/Empty.svelte";
   import FolderCard from "../components/FolderCard.svelte";
   import Icon from "../components/Icon.svelte";
-  import { ago, plural, sampleRateLabel } from "../lib/format";
+  import { ago, fold, plural, sampleRateLabel } from "../lib/format";
   import { releases, resultFolders, sortFolders, type ResultFolder, type Sort } from "../lib/group";
   import { karma } from "../lib/store.svelte";
 
@@ -63,13 +63,13 @@
       if (except !== "bitDepth" && bitDepth && f.quality?.bitDepth !== bitDepth) return false;
     }
     if (words.length) {
-      const haystack = `${f.username} ${f.path} ${f.files.map((x) => x.path).join(" ")}`.toLowerCase();
+      const haystack = fold(`${f.username} ${f.files.map((x) => x.path).join(" ")}`);
       if (!words.every((w) => haystack.includes(w))) return false;
     }
     return true;
   }
 
-  const words = $derived(filter.toLowerCase().split(/\s+/).filter(Boolean));
+  const words = $derived(fold(filter).split(/\s+/).filter(Boolean));
 
   const filtered = $derived(sortFolders(folders.filter((f) => passes(f, words)), sort));
 
