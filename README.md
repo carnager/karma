@@ -43,6 +43,44 @@ Server = https://repo.mooned.de/$arch
 Then run `sudo pacman -Syu karma-git`. Only `x86_64` is built. The recipe is in
 `packaging/arch` if you'd rather run `makepkg -si` yourself.
 
+### Release binaries
+
+Each [release](https://github.com/carnager/karma/releases) has static `karmad`
+binaries for `x86_64` and `aarch64` Linux, with `karmad.service` and
+`config.example.toml`.
+
+### Nix
+
+The flake has the package (`karmad`), an overlay, and modules for NixOS and
+Home Manager. Pin a release with `github:carnager/karma/v0.1.0`:
+
+```nix
+# flake.nix
+inputs.karma.url = "github:carnager/karma";
+
+# NixOS: a system service as user `karma`, at home in /var/lib/karma
+imports = [ inputs.karma.nixosModules.default ];
+services.karmad = {
+  enable = true;
+  openFirewall = true;                    # the peer port, not the web UI
+  passwordFile = "/run/secrets/soulseek";
+  settings = {
+    soulseek.username = "your-username";
+    shares.directories = [ "/srv/music" ];
+  };
+};
+
+# or Home Manager: a user service, files in their usual places
+imports = [ inputs.karma.homeManagerModules.default ];
+services.karmad.enable = true;
+```
+
+`settings` is `config.toml` as Nix. If set, it replaces the file at every
+start, so settings changed in the web UI last until then; left empty, you
+write the file and the web UI keeps its changes. The login link for the
+system service: `sudo -u karma karmad token --url --config
+/var/lib/karma/config.toml --db /var/lib/karma/karma.db`.
+
 ### From source
 
 You need Rust 1.91 or newer, Node and npm, and a C compiler (for SQLite).

@@ -1,0 +1,16 @@
+# Keeps the flake building: the package, its tests, and the modules' options.
+name: nix
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - run: nix build -L .#karmad
+      - run: nix flake check -L
