@@ -11,6 +11,12 @@ pub fn download(d: &StoredDownload) -> api::Download {
         username: d.request.username.clone(),
         path: d.request.path.clone(),
         directory: d.request.directory.to_string_lossy().into_owned(),
+        size: match d.state {
+            DownloadState::Starting { size }
+            | DownloadState::Transferring { size, .. }
+            | DownloadState::Completed { size, .. } => Some(size),
+            _ => d.expected_size,
+        },
         state: download_state(&d.state),
         sources: d.sources,
         origin: d

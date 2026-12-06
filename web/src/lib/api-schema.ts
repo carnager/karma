@@ -667,6 +667,12 @@ export interface components {
             /** @description Remote path. */
             path: string;
             /**
+             * Format: int64
+             * @description The file's size in bytes: what the peer offered once it does,
+             *     before that what search results said, if they did.
+             */
+            size?: number | null;
+            /**
              * Format: int32
              * @description Others known to have the very same file.
              */

@@ -201,6 +201,9 @@ pub struct Download {
     pub path: String,
     /// Local directory the file is saved in.
     pub directory: String,
+    /// The file's size in bytes: what the peer offered once it does,
+    /// before that what search results said, if they did.
+    pub size: Option<u64>,
     pub state: DownloadState,
     /// Others known to have the very same file.
     pub sources: u32,
@@ -634,6 +637,7 @@ mod tests {
             username: "alice".into(),
             path: "Music\\a.flac".into(),
             directory: "/dl/Music".into(),
+            size: Some(2),
             state: DownloadState::Transferring { bytes: 1, size: 2 },
             sources: 0,
             origin: None,

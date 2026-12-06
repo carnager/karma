@@ -192,11 +192,16 @@ async fn download_lifecycle() {
         &h.router,
         "POST",
         "/api/v1/downloads",
-        Some(json!({"username": "alice", "files": ["@@x\\Music\\Album\\01.flac"]})),
+        Some(
+            json!({"username": "alice", "files": ["@@x\\Music\\Album\\01.flac"],
+                    "sizes": [31_457_280]}),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
     let id = added[0]["id"].as_u64().unwrap();
+    // Its size is told before the peer offers it.
+    assert_eq!(added[0]["size"], 31_457_280);
     assert!(added[0]["directory"].as_str().unwrap().ends_with("/Album"));
 
     // The client got it: it watches alice.
