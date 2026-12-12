@@ -99,6 +99,7 @@ async fn run() -> Result<(), String> {
         listen_port: config.network.listen_port,
         login_timeout: Duration::from_secs(15),
         max_pending_peers: karma_core::session::DEFAULT_MAX_PENDING_PEERS,
+        allow_private_peers: false,
     };
 
     let (session, _, mut events) = Session::connect(session_config)

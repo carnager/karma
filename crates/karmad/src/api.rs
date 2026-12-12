@@ -520,7 +520,15 @@ async fn user_picture(
         .await?
         .ok_or(DaemonError::NotFound("picture"))?;
     let content_type = image_type(&picture);
-    Ok(([(header::CONTENT_TYPE, content_type)], picture).into_response())
+    Ok((
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        picture,
+    )
+        .into_response())
 }
 
 /// The image format from its first bytes; clients don't say.
@@ -760,6 +768,7 @@ async fn profile_picture(State(state): State<AppState>) -> Result<Response, Daem
         [
             (header::CONTENT_TYPE, kind),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
         ],
         picture.as_ref().clone(),
     )

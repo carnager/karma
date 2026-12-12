@@ -241,6 +241,7 @@ pub async fn session_with(
         listen_port: 0,
         login_timeout: TIMEOUT,
         max_pending_peers,
+        allow_private_peers: true,
     })
     .await
     .unwrap();
@@ -275,6 +276,7 @@ pub async fn client_with(
             listen_port: 0,
             login_timeout: TIMEOUT,
             max_pending_peers: karma_core::session::DEFAULT_MAX_PENDING_PEERS,
+            allow_private_peers: true,
         },
         config,
     )

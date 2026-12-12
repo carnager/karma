@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use karma_proto::distributed::{DistributedMessage, DistributedSearch, MAX_DISTRIBUTED_FRAME};
 use karma_proto::peer::{FileEntry, PeerMessage, SearchResponse};
@@ -43,6 +43,26 @@ const MAX_ANSWER_FILES: usize = 300;
 /// many searchers can't be reached, and each attempt takes a while to fail.
 const MAX_CONNECTING: usize = 100;
 
+/// Maximum byte length accepted for a distributed `BranchRoot` username.
+const MAX_BRANCH_ROOT_BYTES: usize = 128;
+
+/// Rate-limit window for parent `BranchLevel`/`BranchRoot` updates forwarded to
+/// the Soulseek server.
+const PLACE_UPDATE_WINDOW: Duration = Duration::from_secs(10);
+
+/// Maximum forwarded place updates per window per parent.
+const MAX_PLACE_UPDATES_PER_WINDOW: u32 = 4;
+
+/// Consecutive malformed distributed frames before dropping a parent.
+const MAX_MALFORMED_PARENT_FRAMES: usize = 5;
+
+/// Rate-limit window for outgoing search answers triggered by distributed
+/// searches.
+const SEARCH_ANSWER_WINDOW: Duration = Duration::from_secs(10);
+
+/// Maximum search answers dispatched per window.
+const MAX_SEARCH_ANSWERS_PER_WINDOW: usize = 200;
+
 /// Our place in the distributed network.
 pub(super) struct Distributed {
     /// Connections to possible parents, or only our parent's.
@@ -54,6 +74,8 @@ pub(super) struct Distributed {
     /// Phrases (folded) the server doesn't want in answers.
     forbidden: Arc<[String]>,
     matcher: SyncSender<MatchJob>,
+    answer_window_start: Instant,
+    answers_in_window: usize,
 }
 
 struct ParentLink {
@@ -61,6 +83,8 @@ struct ParentLink {
     task: AbortHandle,
     level: Option<u32>,
     root: Option<String>,
+    place_window_start: Instant,
+    place_updates_in_window: u32,
 }
 
 /// What a possible parent's connection reports.
@@ -84,6 +108,8 @@ impl Distributed {
             from_server: false,
             forbidden: Arc::from([]),
             matcher: start_matcher(internal),
+            answer_window_start: Instant::now(),
+            answers_in_window: 0,
         }
     }
 
@@ -142,7 +168,9 @@ impl Actor {
             if self.distributed.links.len() >= MAX_CANDIDATES {
                 return;
             }
-            if username == self.session.username() || self.distributed.links.contains_key(&username)
+            if username == self.session.username()
+                || self.people.blocked.contains(&username)
+                || self.distributed.links.contains_key(&username)
             {
                 continue;
             }
@@ -159,6 +187,8 @@ impl Actor {
                 task: task.abort_handle(),
                 level: None,
                 root: None,
+                place_window_start: Instant::now(),
+                place_updates_in_window: 0,
             };
             self.distributed.links.insert(username, link);
         }
@@ -181,14 +211,25 @@ impl Actor {
                     self.drop_parent(&username).await;
                     return;
                 };
+                let mut changed = link.level != Some(level);
                 link.level = Some(level);
                 // Some clients don't name the root if it's themselves.
-                if level == 0 {
+                if level == 0 && link.root.as_deref() != Some(username.as_str()) {
                     link.root = Some(username.clone());
+                    changed = true;
                 }
-                self.place_changed(&username).await;
+                if changed {
+                    self.place_changed(&username).await;
+                }
             }
             DistributedMessage::BranchRoot(root) => {
+                if root.is_empty() || root.len() > MAX_BRANCH_ROOT_BYTES {
+                    self.drop_parent(&username).await;
+                    return;
+                }
+                if link.root.as_deref() == Some(root.as_str()) {
+                    return;
+                }
                 link.root = Some(root);
                 self.place_changed(&username).await;
             }
@@ -246,7 +287,7 @@ impl Actor {
     /// A possible parent told its place in the network, or our parent's
     /// changed, and ours with it.
     async fn place_changed(&mut self, username: &str) {
-        let Some(link) = self.distributed.links.get(username) else {
+        let Some(link) = self.distributed.links.get_mut(username) else {
             return;
         };
         // Below ourselves there'd be nobody to get searches from.
@@ -257,7 +298,19 @@ impl Actor {
         if self.distributed.parent.as_deref() != Some(username) {
             return;
         }
+        if link.place_window_start.elapsed() >= PLACE_UPDATE_WINDOW {
+            link.place_window_start = Instant::now();
+            link.place_updates_in_window = 0;
+        }
+        if link.place_updates_in_window >= MAX_PLACE_UPDATES_PER_WINDOW {
+            debug!(
+                parent = username,
+                "parent is sending branch updates too fast; throttling"
+            );
+            return;
+        }
         if let (Some(level), Some(root)) = (link.level, link.root.clone()) {
+            link.place_updates_in_window += 1;
             let _ = self
                 .session
                 .send(ServerRequest::BranchRoot { username: root });
@@ -349,6 +402,17 @@ impl Actor {
 
     /// Sends what we found to whoever searched.
     pub(super) fn answer_search(&mut self, search: &DistributedSearch, files: Vec<FileEntry>) {
+        if self.people.blocked.contains(&search.username) {
+            return;
+        }
+        if self.distributed.answer_window_start.elapsed() >= SEARCH_ANSWER_WINDOW {
+            self.distributed.answer_window_start = Instant::now();
+            self.distributed.answers_in_window = 0;
+        }
+        if self.distributed.answers_in_window >= MAX_SEARCH_ANSWERS_PER_WINDOW {
+            debug!(peer = search.username, "search answer rate limit reached");
+            return;
+        }
         if !self.peers.contains_key(&search.username) {
             let connecting = self
                 .peers
@@ -360,6 +424,7 @@ impl Actor {
                 return;
             }
         }
+        self.distributed.answers_in_window += 1;
         debug!(
             peer = search.username,
             query = search.query,
@@ -414,14 +479,22 @@ async fn run_parent(
     {
         Ok(stream) => {
             let mut stream = BufReader::new(stream);
+            let mut malformed = 0usize;
             loop {
                 match read_message(&mut stream).await {
                     Ok(Some(message)) => {
+                        malformed = 0;
                         if !report(ParentEvent::Message(message)) {
                             return;
                         }
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        malformed += 1;
+                        if malformed >= MAX_MALFORMED_PARENT_FRAMES {
+                            debug!(peer = username, "dropping parent after repeated malformed frames");
+                            break;
+                        }
+                    }
                     Err(error) => {
                         debug!(peer = username, %error, "distributed connection ended");
                         break;

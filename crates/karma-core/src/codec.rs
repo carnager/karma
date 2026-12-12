@@ -46,9 +46,12 @@ impl Decoder for MessageCodec {
     fn decode(&mut self, src: &mut BytesMut) -> io::Result<Option<RawMessage>> {
         let Some(total) = frame::frame_len(src, self.max_body).map_err(invalid_data)? else {
             if let Some(prefix) = src.first_chunk::<LEN_PREFIX>() {
-                // Make room for the rest of this frame in one allocation.
+                // Cap eager reservation so an unauthenticated 4-byte length
+                // prefix cannot pre-allocate 128 MiB before body bytes arrive.
+                const MAX_EAGER_RESERVE: usize = 64 * 1024;
                 let body = u32::from_le_bytes(*prefix) as usize;
-                src.reserve(LEN_PREFIX + body - src.len());
+                let needed = (LEN_PREFIX + body).saturating_sub(src.len());
+                src.reserve(needed.min(MAX_EAGER_RESERVE));
             }
             return Ok(None);
         };
@@ -89,6 +92,15 @@ impl Encoder<&PeerMessage> for MessageCodec {
     }
 }
 
+impl Encoder<Bytes> for MessageCodec {
+    type Error = io::Error;
+
+    fn encode(&mut self, frame: Bytes, dst: &mut BytesMut) -> io::Result<()> {
+        dst.extend_from_slice(&frame);
+        Ok(())
+    }
+}
+
 fn invalid_data(e: karma_proto::FrameError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e)
 }
@@ -119,5 +131,13 @@ mod tests {
         let mut codec = MessageCodec::server();
         let mut buf = BytesMut::from(&[2, 0, 0, 0, 1, 0][..]);
         assert!(codec.decode(&mut buf).is_err());
+    }
+
+    #[test]
+    fn large_prefix_does_not_eagerly_reserve_full_frame() {
+        let mut codec = MessageCodec::peer();
+        let mut buf = BytesMut::from(&(128u32 * 1024 * 1024).to_le_bytes()[..]);
+        assert!(codec.decode(&mut buf).unwrap().is_none());
+        assert!(buf.capacity() <= 128 * 1024);
     }
 }

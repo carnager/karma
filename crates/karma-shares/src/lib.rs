@@ -80,8 +80,8 @@ impl ShareIndex {
         Self::default()
     }
 
-    /// Scans `roots` recursively. Hidden files and folders are skipped;
-    /// symlinks are followed, but each real folder is visited once.
+    /// Scans `roots` recursively. Hidden files, `.part` files, and symlinks
+    /// inside shared folders are skipped; each real folder is visited once.
     /// `progress` gets the number of files found so far now and then.
     pub fn scan(
         roots: &[PathBuf],
@@ -259,10 +259,15 @@ impl Scan<'_> {
                 continue;
             }
             let path = entry.path();
-            // Follows symlinks.
-            let Ok(meta) = fs::metadata(&path) else {
+            // Do not follow symlinks inside shared directories: a symlink can
+            // escape share roots or bypass hidden/`.part` exclusions.
+            let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
+            if meta.file_type().is_symlink() {
+                debug!(path = %path.display(), "skipping symlink in shared folder");
+                continue;
+            }
             if meta.is_dir() {
                 subfolders.push((path, name));
             } else if meta.is_file() {
@@ -377,6 +382,22 @@ mod tests {
         let (_tmp, music) = sample();
         std::os::unix::fs::symlink(&music, music.join("Artist/loop")).unwrap();
         let index = ShareIndex::scan(&[music], &mut NoCache, |_| {});
+        assert_eq!(index.file_count(), 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_cannot_escape_share_root() {
+        let (tmp, music) = sample();
+        let outside = tmp.path().join("secret.txt");
+        fs::write(&outside, b"private").unwrap();
+        std::os::unix::fs::symlink(&outside, music.join("leaked.mp3")).unwrap();
+        let outside_dir = tmp.path().join("outside");
+        write(&outside_dir.join("hidden.mp3"), 5);
+        std::os::unix::fs::symlink(&outside_dir, music.join("linked_dir")).unwrap();
+        let index = ShareIndex::scan(&[music], &mut NoCache, |_| {});
+        assert!(index.resolve("Music\\leaked.mp3").is_none());
+        assert!(index.resolve("Music\\linked_dir\\hidden.mp3").is_none());
         assert_eq!(index.file_count(), 4);
     }
 

@@ -185,7 +185,7 @@ impl Daemon {
         }
         if let Some(path) = &self.runtime.picture_path {
             let saved = match &picture {
-                Some(picture) => std::fs::write(path, picture),
+                Some(picture) => write_atomic_private(path, picture),
                 None => match std::fs::remove_file(path) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                     result => result,
@@ -203,4 +203,47 @@ impl Daemon {
         self.publish(api::Event::Settings(self.settings()));
         Ok(())
     }
+}
+
+fn write_atomic_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    for _ in 0..16 {
+        let mut raw = [0u8; 8];
+        getrandom::fill(&mut raw).map_err(std::io::Error::other)?;
+        let mut suffix = String::with_capacity(16);
+        for b in raw {
+            use std::fmt::Write as _;
+            let _ = write!(suffix, "{b:02x}");
+        }
+        let tmp = dir.join(format!(".profile-picture.{suffix}.tmp"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(mut file) => {
+                let res = (|| {
+                    file.write_all(data)?;
+                    file.sync_all()?;
+                    drop(file);
+                    std::fs::rename(&tmp, path)
+                })();
+                if res.is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+                return res;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a unique temporary file",
+    ))
 }

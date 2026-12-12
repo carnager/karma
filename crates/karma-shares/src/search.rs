@@ -11,6 +11,18 @@ use crate::ShareIndex;
 /// Queries shorter than this (in bytes) match too much to be meant.
 const MIN_QUERY: usize = 3;
 
+/// Maximum query length accepted from the search network.
+const MAX_QUERY_BYTES: usize = 256;
+
+/// Maximum whitespace-separated terms parsed per query.
+const MAX_QUERY_TERMS: usize = 16;
+
+/// Maximum `*ending` wildcards allowed in a single query.
+const MAX_ENDINGS: usize = 3;
+
+/// Minimum length (in characters) of a `*ending` wildcard.
+const MIN_ENDING_CHARS: usize = 2;
+
 /// Which files each word appears in. Files are numbered in share order.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct WordIndex {
@@ -73,21 +85,29 @@ struct Query {
 }
 
 impl Query {
-    fn parse(query: &str) -> Self {
+    fn parse(query: &str) -> Option<Self> {
         let mut parsed = Self::default();
-        for term in query.split_whitespace() {
+        for term in query.split_whitespace().take(MAX_QUERY_TERMS) {
             if let Some(term) = term.strip_prefix('-') {
                 parsed.excluded.extend(words(term));
             } else if let Some(term) = term.strip_prefix('*') {
                 let mut parts = words(term);
                 // Only the first word of "*foo-bar" is cut off.
-                parsed.endings.extend(parts.next());
+                if let Some(ending) = parts.next() {
+                    if ending.chars().count() < MIN_ENDING_CHARS {
+                        return None;
+                    }
+                    parsed.endings.insert(ending);
+                    if parsed.endings.len() > MAX_ENDINGS {
+                        return None;
+                    }
+                }
                 parsed.included.extend(parts);
             } else {
                 parsed.included.extend(words(term));
             }
         }
-        parsed
+        Some(parsed)
     }
 }
 
@@ -155,10 +175,13 @@ impl ShareIndex {
     /// out: the server doesn't want them on the search network.
     #[must_use]
     pub fn search(&self, query: &str, forbidden: &[String], limit: usize) -> Vec<FileEntry> {
-        if query.trim().len() < MIN_QUERY {
+        let trimmed = query.trim();
+        if trimmed.len() < MIN_QUERY || trimmed.len() > MAX_QUERY_BYTES {
             return Vec::new();
         }
-        let query = Query::parse(query);
+        let Some(query) = Query::parse(trimmed) else {
+            return Vec::new();
+        };
         let mut required: Vec<&[u32]> = Vec::new();
         for word in &query.included {
             match self.words.words.get(word.as_str()) {
@@ -166,11 +189,14 @@ impl ShareIndex {
                 None => return Vec::new(),
             }
         }
-        let endings: Vec<Vec<u32>> = query
-            .endings
-            .iter()
-            .map(|ending| self.words.ending_in(ending))
-            .collect();
+        let mut endings: Vec<Vec<u32>> = Vec::with_capacity(query.endings.len());
+        for ending in &query.endings {
+            let found = self.words.ending_in(ending);
+            if found.is_empty() {
+                return Vec::new();
+            }
+            endings.push(found);
+        }
         required.extend(endings.iter().map(Vec::as_slice));
         // The rarest word leaves the least to check.
         required.sort_by_key(|files| files.len());
@@ -353,6 +379,16 @@ mod tests {
     #[test]
     fn empty_index() {
         assert_eq!(ShareIndex::empty().search("marlow", &[], 10), []);
+    }
+
+    #[test]
+    fn hostile_wildcard_and_oversized_queries_are_ignored() {
+        let huge = "marlow ".repeat(64);
+        assert_eq!(search(&huge), NONE);
+        // Single-character suffix wildcard is rejected.
+        assert_eq!(search("*a salt"), NONE);
+        // More than MAX_ENDINGS wildcards is rejected.
+        assert_eq!(search("*ar *ow *lt *ac"), NONE);
     }
 
     #[test]

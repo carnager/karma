@@ -1,6 +1,6 @@
 // Thin HTTP client for karmad's API.
 
-const TOKEN_KEY = "karma.token";
+export const TOKEN_KEY = "karma.token";
 
 export class ApiError extends Error {
   constructor(

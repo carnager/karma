@@ -55,5 +55,5 @@
       <Search {searchId} />
     {/if}
   </Shell>
+  <Notice />
 {/if}
-<Notice />

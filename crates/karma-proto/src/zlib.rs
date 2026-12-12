@@ -9,15 +9,30 @@ use crate::DecodeError;
 /// Inflates `data`, refusing to produce more than `limit` bytes so a tiny
 /// hostile payload can't balloon into gigabytes.
 pub(crate) fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>, DecodeError> {
+    let mut decoder = ZlibDecoder::new(data);
     let mut out = Vec::new();
-    ZlibDecoder::new(data)
-        .take(limit as u64 + 1)
-        .read_to_end(&mut out)
-        .map_err(|e| DecodeError::Zlib(e.to_string()))?;
-    if out.len() > limit {
-        return Err(DecodeError::DecompressedTooLarge(limit));
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        let n = decoder
+            .read(&mut chunk)
+            .map_err(|e| DecodeError::Zlib(e.to_string()))?;
+        if n == 0 {
+            return Ok(out);
+        }
+        if out.len().saturating_add(n) > limit {
+            return Err(DecodeError::DecompressedTooLarge(limit));
+        }
+        if out.capacity() - out.len() < n {
+            let extra = out
+                .capacity()
+                .max(chunk.len())
+                .max(n)
+                .min(limit - out.len());
+            out.try_reserve_exact(extra)
+                .map_err(|_| DecodeError::DecompressedTooLarge(limit))?;
+        }
+        out.extend_from_slice(&chunk[..n]);
     }
-    Ok(out)
 }
 
 pub(crate) fn deflate(data: &[u8]) -> Vec<u8> {

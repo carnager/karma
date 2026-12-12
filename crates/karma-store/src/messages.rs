@@ -109,7 +109,25 @@ impl Store {
         let removed = self
             .conn
             .execute("DELETE FROM messages WHERE username = ?1", [username])?;
+        if removed > 0 {
+            let _ = self.conn.pragma_update(None, "incremental_vacuum", 256);
+        }
         Ok(removed > 0)
+    }
+
+    /// Keeps at most `keep` newest messages in `username`'s conversation,
+    /// deleting older ones.
+    pub fn prune_conversation(&self, username: &str, keep: usize) -> Result<usize, StoreError> {
+        let keep = i64::try_from(keep).unwrap_or(i64::MAX);
+        let removed = self.conn.execute(
+            "DELETE FROM messages
+             WHERE username = ?1
+               AND id NOT IN (
+                   SELECT id FROM messages WHERE username = ?1 ORDER BY id DESC LIMIT ?2
+               )",
+            params![username, keep],
+        )?;
+        Ok(removed)
     }
 }
 

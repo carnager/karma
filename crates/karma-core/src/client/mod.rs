@@ -19,16 +19,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
+use karma_proto::DecodeError;
 use karma_proto::distributed::DistributedSearch;
 use karma_proto::peer::{
-    FileEntry, PeerMessage, SearchResponse, SharedFileList, TransferDirection, UserInfo,
+    self as proto_peer, FileEntry, PeerMessage, SearchResponse, SharedFileList, TransferDirection,
+    UserInfo,
 };
 use karma_proto::server::{ServerRequest, ServerResponse};
 use karma_proto::types::{ConnectionType, UserStatus};
 use karma_shares::ShareIndex;
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tokio_util::codec::Framed;
 use tracing::{debug, warn};
@@ -62,6 +65,24 @@ const DELIVERY_TIME: Duration = Duration::from_secs(5);
 /// How long a connection that was replaced by a newer one to the same peer
 /// may still bring messages.
 const REPLACED_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum outgoing messages buffered per peer connection.
+const MAX_PEER_OUTGOING: usize = 64;
+
+/// Maximum concurrent incoming `F` connections waiting to send their 4-byte token.
+const MAX_PENDING_FILE_CONNS: usize = 64;
+
+/// Maximum concurrent zlib-compressed peer frames being decoded on blocking threads.
+const MAX_CONCURRENT_INFLATES: usize = 4;
+
+/// Maximum files accepted from a single `FileSearchResponse`.
+const MAX_SEARCH_FILES_PER_RESPONSE: usize = 300;
+
+/// Consecutive malformed frames on a peer connection before closing it.
+const MAX_MALFORMED_PEER_FRAMES: usize = 5;
+
+/// Sanity cap for a download whose expected size wasn't specified up front (64 GiB).
+const MAX_UNBOUNDED_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
 /// Limits that keep the client within its means.
 #[derive(Debug, Clone, Copy)]
@@ -270,6 +291,7 @@ enum Command {
         query: String,
         wishlist: bool,
     },
+    RemoveSearch(u32),
     Download {
         id: DownloadId,
         request: DownloadRequest,
@@ -328,6 +350,7 @@ impl Client {
         });
         let distributed = distributed::Distributed::new(internal_tx.clone());
         let limiters = Arc::new(Limiters::default());
+        let empty_listing = empty_listing_frame();
         let actor = Actor {
             config,
             session: session.clone(),
@@ -339,6 +362,8 @@ impl Client {
             peers: HashMap::new(),
             live_links: Arc::default(),
             next_link: 0,
+            pending_file_conns: Arc::new(Semaphore::new(MAX_PENDING_FILE_CONNS)),
+            inflate_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_INFLATES)),
             searches: HashMap::new(),
             downloads: HashMap::new(),
             queue_changed: false,
@@ -348,7 +373,8 @@ impl Client {
             browses: HashMap::new(),
             infos: HashMap::new(),
             shares: Arc::new(ShareIndex::empty()),
-            listing: Listing::Ready(Arc::new(empty_listing())),
+            empty_listing: empty_listing.clone(),
+            listing: Listing::Ready(empty_listing),
             uploads: uploads::Uploads::default(),
             distributed,
             limiters: Arc::clone(&limiters),
@@ -383,6 +409,11 @@ impl Client {
     /// ([`ServerResponse::WishlistInterval`]).
     pub fn wishlist_search(&self, query: &str) -> Result<u32, SessionClosed> {
         self.start_search(query, true)
+    }
+
+    /// Stops forwarding search results for `token` and forgets its counter.
+    pub fn remove_search(&self, token: u32) -> Result<(), SessionClosed> {
+        self.command(Command::RemoveSearch(token))
     }
 
     fn start_search(&self, query: &str, wishlist: bool) -> Result<u32, SessionClosed> {
@@ -550,10 +581,10 @@ enum Internal {
         id: UploadId,
         token: u32,
     },
-    /// The compressed share listing for `generation` is ready.
+    /// The compressed share listing frame for `generation` is ready.
     ListingReady {
         generation: u64,
-        payload: Arc<Vec<u8>>,
+        frame: Bytes,
     },
     /// Something from a (possible) parent in the distributed network.
     Parent {
@@ -577,16 +608,22 @@ enum ConnectFailure {
     Failed(String),
 }
 
+/// A peer message waiting to be written on a `P` link.
+enum OutgoingMessage {
+    Message(PeerMessage),
+    Frame { code: u32, frame: Bytes },
+}
+
 /// Our message connection to one peer.
 enum Link {
     /// Being opened; messages wait here.
     Connecting {
-        queue: Vec<PeerMessage>,
+        queue: Vec<OutgoingMessage>,
         since: Instant,
     },
     Up {
         id: u64,
-        outgoing: mpsc::UnboundedSender<PeerMessage>,
+        outgoing: mpsc::Sender<OutgoingMessage>,
         task: AbortHandle,
         last_used: Instant,
         attached: Instant,
@@ -618,6 +655,10 @@ struct Actor {
     /// Open message connections, counting those that were replaced.
     live_links: Arc<AtomicUsize>,
     next_link: u64,
+    /// Limits concurrent incoming `F` connections waiting on a 4-byte token.
+    pending_file_conns: Arc<Semaphore>,
+    /// Limits concurrent blocking zlib decodes across all peers.
+    inflate_permits: Arc<Semaphore>,
     /// Files reported so far, per search token.
     searches: HashMap<u32, usize>,
     downloads: HashMap<DownloadId, Download>,
@@ -635,6 +676,7 @@ struct Actor {
     /// Callers waiting for a user's info.
     infos: HashMap<String, Vec<oneshot::Sender<Result<UserInfo, String>>>>,
     shares: Arc<ShareIndex>,
+    empty_listing: Bytes,
     listing: Listing,
     uploads: uploads::Uploads,
     distributed: distributed::Distributed,
@@ -648,9 +690,9 @@ enum Listing {
     /// Being built for `generation`; these users are waiting for it.
     Building {
         generation: u64,
-        waiting: Vec<String>,
+        waiting: HashSet<String>,
     },
-    Ready(Arc<Vec<u8>>),
+    Ready(Bytes),
 }
 
 impl Actor {
@@ -736,10 +778,30 @@ impl Actor {
                 self.emit(ClientEvent::Server(msg)).await;
             }
             SessionEvent::Peer(peer) => match peer.kind {
-                ConnectionType::Peer => self.attach(peer.username, peer.stream, true).await,
+                ConnectionType::Peer => self.attach(peer.username, peer.stream).await,
                 ConnectionType::File => {
+                    let expecting = self.downloads.values().any(|d| {
+                        d.request.username == peer.username
+                            && matches!(d.state, DownloadState::Starting { .. })
+                    });
+                    if !expecting {
+                        debug!(
+                            peer = peer.username,
+                            "dropping unexpected file connection with no pending download"
+                        );
+                        return;
+                    }
+                    let Ok(permit) = Arc::clone(&self.pending_file_conns).try_acquire_owned()
+                    else {
+                        debug!(
+                            peer = peer.username,
+                            "dropping file connection: too many pending handshakes"
+                        );
+                        return;
+                    };
                     let internal = self.internal_tx.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let (username, mut stream) = (peer.username, peer.stream);
                         match download::read_transfer_token(&mut stream).await {
                             Ok(token) => {
@@ -777,6 +839,9 @@ impl Actor {
                     ServerRequest::FileSearch { token, query }
                 });
             }
+            Command::RemoveSearch(token) => {
+                self.searches.remove(&token);
+            }
             Command::Download { id, request } => {
                 // A finished download may be started again under its id.
                 if self
@@ -801,13 +866,14 @@ impl Actor {
                     files: shares.file_count(),
                 });
                 self.shares = Arc::clone(&shares);
+                self.cancel_unshared_uploads().await;
                 // Requests waiting for the old listing get the new one.
                 let (generation, waiting) = match &mut self.listing {
                     Listing::Building {
                         generation,
                         waiting,
                     } => (*generation + 1, std::mem::take(waiting)),
-                    Listing::Ready(_) => (0, Vec::new()),
+                    Listing::Ready(_) => (0, HashSet::new()),
                 };
                 self.listing = Listing::Building {
                     generation,
@@ -815,11 +881,8 @@ impl Actor {
                 };
                 let internal = self.internal_tx.clone();
                 tokio::task::spawn_blocking(move || {
-                    let payload = Arc::new(listing_payload(&shares));
-                    let _ = internal.send(Internal::ListingReady {
-                        generation,
-                        payload,
-                    });
+                    let frame = listing_frame(&shares);
+                    let _ = internal.send(Internal::ListingReady { generation, frame });
                 });
             }
             Command::UserInfo { username, reply } => {
@@ -957,7 +1020,7 @@ impl Actor {
     async fn on_internal(&mut self, internal: Internal) {
         match internal {
             Internal::Connected { username, result } => match result {
-                Ok(stream) => self.attach(username, stream, false).await,
+                Ok(stream) => self.attach(username, stream).await,
                 Err(failure) => self.on_connect_failed(username, failure).await,
             },
             Internal::Message { username, message } => {
@@ -1030,21 +1093,21 @@ impl Actor {
             Internal::UploadOfferTimeout { id, token } => {
                 self.on_upload_offer_timeout(id, token).await;
             }
-            Internal::ListingReady {
-                generation,
-                payload,
-            } => {
+            Internal::ListingReady { generation, frame } => {
                 let current = matches!(&self.listing, Listing::Building { generation: g, .. } if *g == generation);
                 if !current {
                     return; // the shares changed again meanwhile
                 }
                 let Listing::Building { waiting, .. } =
-                    std::mem::replace(&mut self.listing, Listing::Ready(Arc::clone(&payload)))
+                    std::mem::replace(&mut self.listing, Listing::Ready(frame.clone()))
                 else {
                     unreachable!("checked above");
                 };
                 for username in waiting {
-                    self.send_to(&username, encoded_listing(&payload));
+                    if self.people.blocked.contains(&username) {
+                        continue;
+                    }
+                    self.send_outgoing(&username, encoded_listing(&frame));
                 }
             }
             Internal::FileTimeout { id, token } => {
@@ -1141,14 +1204,24 @@ impl Actor {
     #[allow(clippy::too_many_lines, reason = "one flat match arm per message")]
     async fn on_peer_message(&mut self, username: String, message: PeerMessage) {
         match message {
-            PeerMessage::FileSearchResponse(response) => {
+            PeerMessage::FileSearchResponse(mut response) => {
+                if self.people.blocked.contains(&username) {
+                    return;
+                }
                 let Some(reported) = self.searches.get_mut(&response.token) else {
                     return;
                 };
                 if *reported >= self.config.max_search_results {
                     return;
                 }
-                *reported += response.files.len();
+                let remaining = self.config.max_search_results - *reported;
+                response
+                    .files
+                    .truncate(remaining.min(MAX_SEARCH_FILES_PER_RESPONSE));
+                response
+                    .private_files
+                    .truncate(MAX_SEARCH_FILES_PER_RESPONSE);
+                *reported += response.files.len().max(1);
                 self.emit(ClientEvent::SearchResult { username, response })
                     .await;
             }
@@ -1198,6 +1271,7 @@ impl Actor {
                     s.is_active() && !matches!(s, DownloadState::Transferring { .. })
                 };
                 if let Some(id) = self.find_download(&username, &path, pending) {
+                    let reason = uploads::truncate_reason(&reason);
                     self.set_state(id, DownloadState::Failed { reason }).await;
                 }
             }
@@ -1210,20 +1284,30 @@ impl Actor {
                 }
             }
             PeerMessage::UserInfoRequest => {
+                if self.people.blocked.contains(&username) {
+                    return;
+                }
                 let info = self.user_info();
                 self.send_to(&username, PeerMessage::UserInfoResponse(info));
             }
             PeerMessage::SharedFileListRequest if self.people.blocked.contains(&username) => {
-                let nothing = Arc::new(empty_listing());
-                self.send_to(&username, encoded_listing(&nothing));
+                let message = encoded_listing(&self.empty_listing);
+                self.send_outgoing(&username, message);
             }
-            PeerMessage::SharedFileListRequest => match &mut self.listing {
-                Listing::Ready(payload) => {
-                    let message = encoded_listing(payload);
-                    self.send_to(&username, message);
+            PeerMessage::SharedFileListRequest => {
+                let max_waiting = self.config.max_peer_connections.max(64);
+                match &mut self.listing {
+                    Listing::Ready(frame) => {
+                        let message = encoded_listing(frame);
+                        self.send_outgoing(&username, message);
+                    }
+                    Listing::Building { waiting, .. } => {
+                        if waiting.len() < max_waiting {
+                            waiting.insert(username);
+                        }
+                    }
                 }
-                Listing::Building { waiting, .. } => waiting.push(username),
-            },
+            }
             PeerMessage::FolderContentsRequest { token, folder } => {
                 let folders = if self.people.blocked.contains(&username) {
                     Vec::new()
@@ -1264,6 +1348,13 @@ impl Actor {
         {
             accept = None;
             let reason = "this source has another file by that name".to_owned();
+            self.set_state(id, DownloadState::Failed { reason }).await;
+        } else if let Some(id) = accept
+            && wanted.is_none()
+            && size.is_some_and(|offered| offered > MAX_UNBOUNDED_DOWNLOAD_BYTES)
+        {
+            accept = None;
+            let reason = "offered file size exceeds safety limit".to_owned();
             self.set_state(id, DownloadState::Failed { reason }).await;
         }
         let reply = PeerMessage::TransferResponse {
@@ -1451,20 +1542,38 @@ impl Actor {
 
     /// Sends `message` to `username`, connecting first if needed.
     fn send_to(&mut self, username: &str, message: PeerMessage) {
+        self.send_outgoing(username, OutgoingMessage::Message(message));
+    }
+
+    fn send_outgoing(&mut self, username: &str, message: OutgoingMessage) {
         let message = match self.peers.get_mut(username) {
             Some(Link::Up {
                 outgoing,
                 last_used,
                 ..
-            }) => match outgoing.send(message) {
+            }) => match outgoing.try_send(message) {
                 Ok(()) => {
                     *last_used = Instant::now();
                     return;
                 }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    debug!(peer = username, "peer outgoing queue full; closing slow peer");
+                    if let Some(Link::Up { task, .. }) = self.peers.remove(username) {
+                        task.abort();
+                    }
+                    return;
+                }
                 // The link died since we last heard of it.
-                Err(failed) => failed.0,
+                Err(mpsc::error::TrySendError::Closed(failed)) => failed,
             },
-            Some(Link::Connecting { queue, .. }) => return queue.push(message),
+            Some(Link::Connecting { queue, .. }) => {
+                if queue.len() < MAX_PEER_OUTGOING {
+                    queue.push(message);
+                } else {
+                    debug!(peer = username, "dropping message: connecting queue full");
+                }
+                return;
+            }
             None => message,
         };
         self.peers.insert(
@@ -1552,17 +1661,21 @@ impl Actor {
     }
 
     /// Makes `stream` the message connection to `username`.
-    async fn attach(&mut self, username: String, stream: TcpStream, incoming: bool) {
-        let wanted = !incoming
-            || self.needs_link(&username)
+    async fn attach(&mut self, username: String, stream: TcpStream) {
+        let wanted = self.needs_link(&username)
             || matches!(self.peers.get(&username), Some(Link::Connecting { .. }));
-        if !self.make_room(&username) && !wanted {
+        let replacing = matches!(self.peers.get(&username), Some(Link::Up { .. }));
+        let has_room = self.make_room(&username);
+        let hard_limit = self.config.max_peer_connections.saturating_mul(2);
+        if (!has_room && !wanted)
+            || (!has_room && !replacing && self.live_links.load(Ordering::Relaxed) >= hard_limit)
+        {
             debug!(peer = username, "too many peer connections; refusing one");
             return;
         }
         let link = self.next_link;
         self.next_link += 1;
-        let (outgoing, rx) = mpsc::unbounded_channel();
+        let (outgoing, rx) = mpsc::channel(MAX_PEER_OUTGOING);
         let task = tokio::spawn(run_link(
             username.clone(),
             link,
@@ -1570,6 +1683,7 @@ impl Actor {
             rx,
             self.internal_tx.clone(),
             LiveLink::new(&self.live_links),
+            Arc::clone(&self.inflate_permits),
         ));
         let previous = self.peers.insert(
             username.clone(),
@@ -1582,10 +1696,20 @@ impl Actor {
                 heard: false,
             },
         );
-        if let Some(Link::Connecting { queue, .. }) = previous {
-            for message in queue {
-                let _ = outgoing.send(message);
+        match previous {
+            Some(Link::Connecting { queue, .. }) => {
+                for message in queue {
+                    if outgoing.try_send(message).is_err() {
+                        break;
+                    }
+                }
             }
+            Some(Link::Up { task, .. })
+                if self.live_links.load(Ordering::Relaxed) >= hard_limit =>
+            {
+                task.abort();
+            }
+            _ => {}
         }
         // Requests waiting for this peer are now with it.
         for id in self.downloads_of(&username, |s| *s == DownloadState::Connecting) {
@@ -1598,22 +1722,20 @@ impl Actor {
     }
 }
 
-/// The compressed payload of a `SharedFileListResponse` for `shares`.
-fn listing_payload(shares: &ShareIndex) -> Vec<u8> {
-    let frame = PeerMessage::SharedFileListResponse(shares.listing()).to_frame();
-    // Drop the length prefix and code; the codec adds them again.
-    frame[8..].to_vec()
+/// The compressed full wire frame of a `SharedFileListResponse` for `shares`.
+fn listing_frame(shares: &ShareIndex) -> Bytes {
+    Bytes::from(PeerMessage::SharedFileListResponse(shares.listing()).to_frame())
 }
 
-fn empty_listing() -> Vec<u8> {
-    listing_payload(&ShareIndex::empty())
+fn empty_listing_frame() -> Bytes {
+    listing_frame(&ShareIndex::empty())
 }
 
-/// A ready-made share listing: an already encoded message body.
-fn encoded_listing(payload: &Arc<Vec<u8>>) -> PeerMessage {
-    PeerMessage::Unknown {
-        code: karma_proto::peer::code::SHARED_FILE_LIST_RESPONSE,
-        payload: payload.as_ref().clone(),
+/// A ready-made share listing: a zero-copy handle to an already encoded wire frame.
+fn encoded_listing(frame: &Bytes) -> OutgoingMessage {
+    OutgoingMessage::Frame {
+        code: proto_peer::code::SHARED_FILE_LIST_RESPONSE,
+        frame: frame.clone(),
     }
 }
 
@@ -1687,32 +1809,36 @@ async fn run_link(
     username: String,
     link: u64,
     stream: TcpStream,
-    mut outgoing: mpsc::UnboundedReceiver<PeerMessage>,
+    mut outgoing: mpsc::Receiver<OutgoingMessage>,
     internal: mpsc::UnboundedSender<Internal>,
     _live: LiveLink,
+    inflate_permits: Arc<Semaphore>,
 ) {
     let (mut sink, mut source) = Framed::new(stream, MessageCodec::peer()).split();
-    // Once the actor replaces this link we stop writing but keep reading:
-    // the peer may still answer here.
+    // Once the actor replaces this link we stop writing and give it a single
+    // absolute deadline to finish delivering any in-flight answers.
     let mut writable = true;
+    let mut replaced_deadline: Option<tokio::time::Instant> = None;
+    let mut malformed = 0usize;
     loop {
-        let timeout = if writable {
-            IDLE_TIMEOUT
-        } else {
-            REPLACED_TIMEOUT
-        };
+        let deadline =
+            replaced_deadline.unwrap_or_else(|| tokio::time::Instant::now() + IDLE_TIMEOUT);
         tokio::select! {
-            message = outgoing.recv(), if writable => match message {
-                Some(message) => {
-                    debug!(peer = %username, code = message.code(), "-> peer");
-                    if let Err(error) = sink.send(message).await {
-                        debug!(peer = %username, %error, "peer connection write failed");
-                        break;
-                    }
+            message = outgoing.recv(), if writable => if let Some(message) = message {
+                let (code, frame) = match message {
+                    OutgoingMessage::Message(msg) => (msg.code(), Bytes::from(msg.to_frame())),
+                    OutgoingMessage::Frame { code, frame } => (code, frame),
+                };
+                debug!(peer = %username, code, "-> peer");
+                if let Err(error) = sink.send(frame).await {
+                    debug!(peer = %username, %error, "peer connection write failed");
+                    break;
                 }
-                None => writable = false,
+            } else {
+                writable = false;
+                replaced_deadline = Some(tokio::time::Instant::now() + REPLACED_TIMEOUT);
             },
-            next = tokio::time::timeout(timeout, source.next()) => match next {
+            next = tokio::time::timeout_at(deadline, source.next()) => match next {
                 Err(_) => {
                     debug!(peer = %username, "closing idle peer connection");
                     break;
@@ -1722,22 +1848,69 @@ async fn run_link(
                     debug!(peer = %username, %error, "peer connection read failed");
                     break;
                 }
-                Ok(Some(Ok(raw))) => match PeerMessage::decode(raw.code, &raw.payload) {
-                    Ok(message) => {
-                        debug!(peer = %username, code = raw.code, "<- peer");
-                        let username = username.clone();
-                        if internal.send(Internal::Message { username, message }).is_err() {
+                Ok(Some(Ok(raw))) => {
+                    let Some(decoded) = decode_peer_frame(raw, deadline, &inflate_permits).await else {
+                        break;
+                    };
+                    match decoded {
+                        Ok(message) => {
+                            malformed = 0;
+                            debug!(peer = %username, code = message.code(), "<- peer");
+                            let username = username.clone();
+                            if internal.send(Internal::Message { username, message }).is_err() {
+                                break;
+                            }
+                        }
+                        Err(error @ DecodeError::DecompressedTooLarge { .. }) => {
+                            warn!(peer = %username, %error, "closing peer after oversized compressed message");
                             break;
                         }
+                        Err(error) => {
+                            malformed += 1;
+                            warn!(peer = %username, %error, "skipping malformed peer message");
+                            if malformed >= MAX_MALFORMED_PEER_FRAMES {
+                                debug!(peer = %username, "closing peer after repeated malformed messages");
+                                break;
+                            }
+                        }
                     }
-                    Err(error) => {
-                        warn!(peer = %username, code = raw.code, %error, "skipping malformed peer message");
-                    }
-                },
+                }
             },
         }
     }
     let _ = internal.send(Internal::LinkClosed { username, link });
+}
+
+/// Decodes a single raw peer frame, skipping unused compressed types and
+/// offloading large zlib decodes to bounded blocking threads.
+async fn decode_peer_frame(
+    raw: crate::codec::RawMessage,
+    deadline: tokio::time::Instant,
+    inflate_permits: &Semaphore,
+) -> Option<Result<PeerMessage, DecodeError>> {
+    // We never request or handle FolderContentsResponse; skip its zlib
+    // decompression while still marking the peer heard.
+    if raw.code == proto_peer::code::FOLDER_CONTENTS_RESPONSE {
+        return Some(Ok(PeerMessage::Unknown {
+            code: raw.code,
+            payload: Vec::new(),
+        }));
+    }
+    if matches!(
+        raw.code,
+        proto_peer::code::SHARED_FILE_LIST_RESPONSE | proto_peer::code::FILE_SEARCH_RESPONSE
+    ) {
+        let Ok(Ok(permit)) = tokio::time::timeout_at(deadline, inflate_permits.acquire()).await
+        else {
+            return None;
+        };
+        let code = raw.code;
+        let payload = raw.payload;
+        let res = tokio::task::spawn_blocking(move || PeerMessage::decode(code, &payload)).await;
+        drop(permit);
+        return res.ok();
+    }
+    Some(PeerMessage::decode(raw.code, &raw.payload))
 }
 
 #[cfg(test)]

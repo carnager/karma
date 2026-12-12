@@ -111,6 +111,7 @@ async fn run() -> Result<(), String> {
                 listen_port: config.network.listen_port,
                 login_timeout: Duration::from_secs(30),
                 max_pending_peers: limits.max_pending_peers,
+                allow_private_peers: false,
             },
             client: ClientConfig {
                 max_active_downloads: config.downloads.max_active,

@@ -29,6 +29,7 @@ pub fn load(path: Option<PathBuf>) -> Result<Loaded, String> {
         listen_port: config.network.listen_port,
         login_timeout: Duration::from_secs(15),
         max_pending_peers: karma_core::session::DEFAULT_MAX_PENDING_PEERS,
+        allow_private_peers: false,
     };
     let client = ClientConfig {
         max_active_downloads: config.downloads.max_active,

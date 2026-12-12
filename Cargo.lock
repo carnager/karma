@@ -537,6 +537,7 @@ dependencies = [
 name = "karma-config"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.4.3",
  "karma-proto",
  "serde",
  "tempfile",
@@ -552,11 +553,13 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
+ "getrandom 0.4.3",
  "karma-config",
  "karma-proto",
  "karma-shares",
  "karma-store",
  "karma-testkit",
+ "rustix",
  "socket2",
  "tempfile",
  "thiserror",

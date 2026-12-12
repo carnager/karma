@@ -49,6 +49,7 @@ fn config(server: SocketAddr, gateway: Option<SocketAddr>) -> DaemonConfig {
             listen_port: 0,
             login_timeout: TIMEOUT,
             max_pending_peers: karma_core::session::DEFAULT_MAX_PENDING_PEERS,
+            allow_private_peers: true,
         },
         client: ClientConfig::default(),
         port_mapping: true,

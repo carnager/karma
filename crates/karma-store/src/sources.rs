@@ -66,17 +66,26 @@ impl Store {
         )?)
     }
 
-    /// Every source but the current one, the most promising first: those not
-    /// given up on yet, then those given up on the longest ago.
+    /// Every non-blocked source but the current one, the most promising first:
+    /// those not given up on yet, then those given up on the longest ago.
     pub fn sources(&self, id: DownloadId) -> Result<Vec<StoredSource>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT s.* FROM download_sources s JOIN downloads d ON d.id = s.download_id
              WHERE d.id = ?1 AND (s.username <> d.username OR s.path <> d.path)
+               AND NOT EXISTS (SELECT 1 FROM users u WHERE u.username = s.username AND u.blocked = 1)
              ORDER BY s.tried_at NULLS FIRST, s.slot_free DESC, s.queue_length,
                  s.upload_speed DESC, s.username, s.path",
         )?;
         let rows = stmt.query_map([id_to_row(id)], read_source)?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Removes all queued alternate sources belonging to `username`.
+    pub fn delete_sources_for_user(&self, username: &str) -> Result<usize, StoreError> {
+        Ok(self.conn.execute(
+            "DELETE FROM download_sources WHERE username = ?1",
+            [username],
+        )?)
     }
 
     /// Gets a download from another source from now on, and remembers that
@@ -187,7 +196,10 @@ mod tests {
     fn switching_and_back() {
         let (store, id) = setup();
         store.add_sources(id, &[source("bob", true, 0)]).unwrap();
-        assert_eq!(store.download(id).unwrap().unwrap().request.size, None);
+        assert_eq!(
+            store.download(id).unwrap().unwrap().request.size,
+            Some(100)
+        );
 
         let d = store
             .switch_source(id, "bob", "bob\\one.flac")
@@ -208,8 +220,28 @@ mod tests {
             .switch_source(id, "alice", "M\\01 one.flac")
             .unwrap()
             .unwrap();
-        assert_eq!((d.origin, d.request.size), (None, None));
+        assert_eq!((d.origin, d.request.size), (None, Some(100)));
         assert_eq!(d.request.save_as.as_deref(), Some("01 one.flac"));
+    }
+
+    #[test]
+    fn blocked_users_are_excluded_from_sources() {
+        let (store, id) = setup();
+        store
+            .add_sources(id, &[source("bob", true, 0), source("mallory", true, 0)])
+            .unwrap();
+        store
+            .save_user(&crate::StoredUser {
+                username: "mallory".into(),
+                buddy: false,
+                blocked: true,
+                preferred: false,
+                note: String::new(),
+            })
+            .unwrap();
+        assert_eq!(names(&store, id), ["bob"]);
+        assert_eq!(store.download(id).unwrap().unwrap().sources, 1);
+        assert_eq!(store.delete_sources_for_user("mallory").unwrap(), 1);
     }
 
     #[test]

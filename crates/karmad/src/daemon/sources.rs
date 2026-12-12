@@ -283,7 +283,7 @@ impl Daemon {
             let results = searches.values().flat_map(|s| s.results.iter());
             same_files(&results, &d.request.username, &d.request.path, size)
         };
-        found.retain(|s| s.username != self.config.session.username);
+        found.retain(|s| s.username != self.config.session.username && !self.is_blocked(&s.username));
         if found.is_empty() {
             return Ok(false);
         }
@@ -353,7 +353,7 @@ impl Daemon {
         Ok(lock(&self.store)
             .sources(id)?
             .into_iter()
-            .find(|s| is_better(s, why, again, now)))
+            .find(|s| !self.is_blocked(&s.username) && is_better(s, why, again, now)))
     }
 
     fn switch(&self, id: u64, to: &StoredSource) -> Result<Option<api::Download>, DaemonError> {

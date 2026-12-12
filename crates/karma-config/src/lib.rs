@@ -448,14 +448,61 @@ pub mod edit {
         // Never write a file the daemon couldn't start with.
         new.parse::<Config>()?;
 
-        let tmp = path.with_extension("toml.tmp");
         let permissions = fs::metadata(path).map_err(write_err)?.permissions();
-        let mut file = fs::File::create(&tmp).map_err(write_err)?;
-        fs::set_permissions(&tmp, permissions).map_err(write_err)?;
-        file.write_all(new.as_bytes()).map_err(write_err)?;
-        file.sync_all().map_err(write_err)?;
-        drop(file);
-        fs::rename(&tmp, path).map_err(write_err)
+        let (tmp, mut file) = create_temp_file(path, &permissions).map_err(write_err)?;
+        let result = (|| {
+            file.write_all(new.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, path)
+        })();
+        if let Err(error) = result {
+            let _ = fs::remove_file(&tmp);
+            return Err(write_err(error));
+        }
+        Ok(())
+    }
+
+    fn create_temp_file(
+        path: &Path,
+        permissions: &fs::Permissions,
+    ) -> std::io::Result<(PathBuf, fs::File)> {
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let stem = path
+            .file_name()
+            .map_or_else(|| "config.toml".to_owned(), |n| n.to_string_lossy().into_owned());
+        for _ in 0..16 {
+            let mut raw = [0u8; 8];
+            getrandom::fill(&mut raw).map_err(std::io::Error::other)?;
+            let mut suffix = String::with_capacity(16);
+            for b in raw {
+                use std::fmt::Write;
+                let _ = write!(suffix, "{b:02x}");
+            }
+            let tmp = dir.join(format!(".{stem}.{suffix}.tmp"));
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                // Never create the temp file with group/other access.
+                let mode = permissions.mode() & 0o600;
+                opts.mode(if mode == 0 { 0o600 } else { mode });
+            }
+            match opts.open(&tmp) {
+                Ok(file) => {
+                    #[cfg(not(unix))]
+                    let _ = fs::set_permissions(&tmp, permissions.clone());
+                    return Ok((tmp, file));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate a unique temporary config file",
+        ))
     }
 }
 

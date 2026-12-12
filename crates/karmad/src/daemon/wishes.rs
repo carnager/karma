@@ -17,11 +17,21 @@ use super::{Daemon, DaemonError, lock, unix_now};
 /// Pace if the server doesn't set one.
 const DEFAULT_INTERVAL: Duration = Duration::from_mins(12);
 
+/// Minimum wishlist interval we accept from the server so a hostile or buggy
+/// server cannot drive a tight wishlist search loop.
+const MIN_WISH_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Users kept per wish.
 const MAX_USERS: u32 = 300;
 
 /// Files kept per user and wish.
 const MAX_FILES: usize = 300;
+
+/// Maximum UTF-8 byte length of a file path stored in a wish result.
+const MAX_PATH_BYTES: usize = 1024;
+
+/// Maximum serialized JSON byte size for one `(wish_id, username)` row.
+const MAX_RESULT_JSON_BYTES: usize = 256 * 1024;
 
 const LOSSLESS: [&str; 9] = [
     "flac", "wav", "ape", "wv", "aiff", "aif", "alac", "dsf", "dff",
@@ -166,7 +176,13 @@ impl Daemon {
 
     pub(super) fn set_wish_interval(&self, seconds: u32) {
         if seconds > 0 {
-            *lock(&self.wishes.interval) = Some(Duration::from_secs(seconds.into()));
+            let floor = if self.config.session.allow_private_peers {
+                Duration::from_secs(1)
+            } else {
+                MIN_WISH_INTERVAL
+            };
+            let interval = Duration::from_secs(seconds.into()).max(floor);
+            *lock(&self.wishes.interval) = Some(interval);
             self.wishes.poke.notify_one();
         }
     }
@@ -192,6 +208,14 @@ impl Daemon {
         id: i64,
         mut result: api::SearchResult,
     ) -> Result<bool, DaemonError> {
+        if result.username == self.config.session.username || self.is_blocked(&result.username) {
+            return Ok(false);
+        }
+        result.files.retain(|f| f.path.len() <= MAX_PATH_BYTES);
+        result.files.truncate(MAX_FILES);
+        if result.files.is_empty() {
+            return Ok(false);
+        }
         let store = lock(&self.store);
         let Some(wish) = store.wish(id)? else {
             return Ok(false);
@@ -199,20 +223,30 @@ impl Daemon {
         if wish.lossless {
             result.files.retain(|f| is_lossless(&f.path));
         }
-        if result.files.is_empty() || result.username == self.config.session.username {
+        if result.files.is_empty() {
             return Ok(false);
         }
         let known = store.wish_result(id, &result.username)?;
         if known.is_none() && wish.users >= MAX_USERS {
             return Ok(false);
         }
+        let had_row = known.is_some();
         let files = known
             .and_then(|k| serde_json::from_str::<api::SearchResult>(&k.result).ok())
             .map(|k| k.files)
             .unwrap_or_default();
+        if had_row && files.len() >= MAX_FILES {
+            return Ok(false);
+        }
         let fresh = merge(files, &mut result.files);
+        if had_row && !fresh {
+            return Ok(false);
+        }
         let json =
             serde_json::to_string(&result).map_err(|e| DaemonError::BadRequest(e.to_string()))?;
+        if json.len() > MAX_RESULT_JSON_BYTES {
+            return Ok(false);
+        }
         store.save_wish_result(id, &result.username, &json, fresh)?;
         Ok(fresh)
     }

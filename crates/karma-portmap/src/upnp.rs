@@ -18,6 +18,12 @@ pub(crate) const PORT: u16 = 1900;
 /// Routers asked for their description.
 const MAX_ROUTERS: usize = 8;
 
+/// Maximum WAN connection services accepted from one router description.
+const MAX_SERVICES_PER_ROUTER: usize = 4;
+
+/// Maximum total WAN connection services tried across all discovered routers.
+const MAX_TOTAL_SERVICES: usize = 8;
+
 /// How long to keep listening once a router answered.
 const SETTLE: Duration = Duration::from_millis(500);
 
@@ -85,9 +91,18 @@ pub(crate) async fn find(targets: &[SocketAddr], wait: Duration) -> Vec<Router> 
     };
     let mut routers: Vec<Router> = Vec::new();
     for location in locations {
+        if routers.len() >= MAX_TOTAL_SERVICES {
+            break;
+        }
         match http::get(&location).await {
             Ok(response) if response.status == 200 => {
-                for router in describe(&location, &response.body) {
+                for router in describe(&location, &response.body)
+                    .into_iter()
+                    .take(MAX_SERVICES_PER_ROUTER)
+                {
+                    if routers.len() >= MAX_TOTAL_SERVICES {
+                        break;
+                    }
                     if !routers.contains(&router) {
                         routers.push(router);
                     }
@@ -129,9 +144,13 @@ async fn discover(targets: &[SocketAddr], wait: Duration) -> io::Result<Vec<Url>
             }
         }
     }
+    let gateway_ip = targets
+        .iter()
+        .find(|t| !t.ip().is_multicast())
+        .map(SocketAddr::ip);
     let mut deadline = tokio::time::Instant::now() + wait;
     let mut locations = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen_ips = HashSet::new();
     let mut buf = [0; 2048];
     while locations.len() < MAX_ROUTERS {
         let Ok(received) = tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await
@@ -141,12 +160,18 @@ async fn discover(targets: &[SocketAddr], wait: Duration) -> io::Result<Vec<Url>
         let Ok((len, from)) = received else {
             continue; // somebody doesn't listen there
         };
+        // If we know the default gateway, ignore spoofed replies from other LAN hosts.
+        if let Some(gw) = gateway_ip
+            && from.ip() != gw
+        {
+            continue;
+        }
         let answer = String::from_utf8_lossy(&buf[..len]);
         // A device speaks for itself only.
         let Some(url) = location(&answer).filter(|url| url.addr.ip() == from.ip()) else {
             continue;
         };
-        if seen.insert((url.addr, url.path.clone())) {
+        if seen_ips.insert(from.ip()) {
             locations.push(url);
             deadline = deadline.min(tokio::time::Instant::now() + SETTLE);
         }

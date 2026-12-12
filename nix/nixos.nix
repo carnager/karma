@@ -59,6 +59,13 @@ in
   // common.options;
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = !(cfg.settings ? soulseek && cfg.settings.soulseek ? password);
+        message = "services.karmad.settings.soulseek.password must not be set because it would be written to the world-readable Nix store; use services.karmad.passwordFile instead.";
+      }
+    ];
+
     environment.systemPackages = [ cfg.package ];
 
     users.users = lib.mkIf (cfg.user == "karma") {
@@ -70,7 +77,7 @@ in
     };
     users.groups = lib.mkIf (cfg.group == "karma") { karma = { }; };
 
-    systemd.tmpfiles.rules = [ "d '${cfg.dataDir}' 0750 ${cfg.user} ${cfg.group} - -" ];
+    systemd.tmpfiles.rules = [ "d '${cfg.dataDir}' 0700 ${cfg.user} ${cfg.group} - -" ];
 
     networking.firewall.allowedTCPPorts = lib.mkIf cfg.openFirewall [ listenPort ];
 
@@ -96,6 +103,7 @@ in
         Restart = "on-failure";
         RestartSec = 10;
         LimitNOFILE = 65536;
+        UMask = "0077";
         NoNewPrivileges = true;
         PrivateTmp = true;
         PrivateDevices = true;

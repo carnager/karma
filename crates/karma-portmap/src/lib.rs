@@ -187,11 +187,11 @@ impl Mapping {
         matches!(self.forward, Forward::Existing)
     }
 
-    /// Whether the router's address is one the internet can reach. If not,
-    /// there's another router in front of it, e.g. the provider's.
+    /// Whether the router's address is confirmed to be one the internet can
+    /// reach. If not (or unknown), there may be another router in front of it.
     #[must_use]
     pub fn is_public(&self) -> bool {
-        self.external_ip.is_none_or(network::is_public)
+        self.external_ip.is_some_and(network::is_public)
     }
 
     /// When to call [`Mapper::map`] again to keep the forward (or notice that

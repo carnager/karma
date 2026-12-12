@@ -37,6 +37,10 @@ const ANSWER_TURN_TIMEOUT: Duration = Duration::from_secs(15);
 /// Default for [`SessionConfig::max_pending_peers`].
 pub const DEFAULT_MAX_PENDING_PEERS: usize = 1000;
 
+/// Maximum queued indirect connection requests waiting for a turn.
+const MAX_QUEUED_ANSWER_MULTIPLIER: usize = 4;
+const MIN_QUEUED_ANSWERS: usize = 64;
+
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
     /// Server address as `host:port`.
@@ -49,6 +53,10 @@ pub struct SessionConfig {
     /// Connections we open at once because peers asked for it. A search
     /// brings thousands of such requests, and many lead nowhere.
     pub max_pending_peers: usize,
+    /// Whether outbound peer dials may target non-public IPv4 ranges (loopback,
+    /// RFC1918, link-local, CGNAT, etc.). False in production; true for local
+    /// integration tests.
+    pub allow_private_peers: bool,
 }
 
 /// Things the session tells its owner about.
@@ -114,6 +122,7 @@ struct Inner {
     username: String,
     listen_port: u16,
     next_token: AtomicU32,
+    allow_private_peers: bool,
 }
 
 enum Command {
@@ -176,6 +185,10 @@ impl Session {
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::channel(1024);
         let (internal_tx, internal_rx) = mpsc::unbounded_channel();
+        let max_queued_answers = config
+            .max_pending_peers
+            .saturating_mul(MAX_QUEUED_ANSWER_MULTIPLIER)
+            .max(MIN_QUEUED_ANSWERS);
         let actor = Actor {
             server,
             commands: command_rx,
@@ -187,6 +200,9 @@ impl Session {
             pending_pierce: HashMap::new(),
             answers: Arc::new(Semaphore::new(config.max_pending_peers)),
             file_answers: Arc::new(Semaphore::new(config.max_pending_peers)),
+            answer_waiters: Arc::new(Semaphore::new(max_queued_answers)),
+            file_answer_waiters: Arc::new(Semaphore::new(max_queued_answers)),
+            allow_private_peers: config.allow_private_peers,
         };
         tokio::spawn(actor.run());
 
@@ -196,6 +212,7 @@ impl Session {
                 username: config.username,
                 listen_port,
                 next_token: AtomicU32::new(initial_token()),
+                allow_private_peers: config.allow_private_peers,
             }),
         };
         Ok((session, info, event_rx))
@@ -265,7 +282,7 @@ impl Session {
     ) -> Result<TcpStream, PeerConnectError> {
         let (pierce_tx, pierce_rx) = oneshot::channel();
         self.command(Command::ConnectIndirect {
-            token: self.next_token(),
+            token: random_token(),
             username: username.to_owned(),
             kind: kind.clone(),
             reply: pierce_tx,
@@ -276,6 +293,7 @@ impl Session {
             reply: addr_tx,
         })?;
 
+        let allow_private_peers = self.inner.allow_private_peers;
         let direct = async {
             let addr = addr_rx
                 .await
@@ -285,6 +303,15 @@ impl Session {
                 let error = io::Error::new(
                     io::ErrorKind::ConnectionRefused,
                     "peer has no listening port",
+                );
+                return Err(Direct::Failed(error));
+            }
+            if let SocketAddr::V4(v4) = addr
+                && !is_allowed_peer_ip(*v4.ip(), allow_private_peers)
+            {
+                let error = io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "peer address is not a public IPv4 address",
                 );
                 return Err(Direct::Failed(error));
             }
@@ -353,6 +380,45 @@ fn initial_token() -> u32 {
     nanos | 1
 }
 
+/// Unpredictable non-zero token for indirect (`PierceFirewall`) handshakes so
+/// an observer of sequential search/transfer tokens cannot hijack them.
+fn random_token() -> u32 {
+    let mut bytes = [0u8; 4];
+    if getrandom::fill(&mut bytes).is_ok() {
+        let token = u32::from_le_bytes(bytes);
+        return if token == 0 { 1 } else { token };
+    }
+    initial_token()
+}
+
+/// Whether `ip` is safe to dial as a Soulseek peer.
+#[must_use]
+pub(crate) fn is_allowed_peer_ip(ip: Ipv4Addr, allow_private: bool) -> bool {
+    if ip.is_unspecified() {
+        return false;
+    }
+    if allow_private {
+        return true;
+    }
+    let [a, b, c, _] = ip.octets();
+    let is_this_network = a == 0;
+    let is_cgnat = a == 100 && (b & 0xc0) == 64;
+    let is_ietf_protocol = a == 192 && b == 0 && c == 0;
+    let is_benchmarking = a == 198 && (b & 0xfe) == 18;
+    let is_reserved = a >= 240;
+    !is_this_network
+        && !ip.is_loopback()
+        && !ip.is_private()
+        && !ip.is_link_local()
+        && !ip.is_broadcast()
+        && !ip.is_multicast()
+        && !ip.is_documentation()
+        && !is_cgnat
+        && !is_ietf_protocol
+        && !is_benchmarking
+        && !is_reserved
+}
+
 struct Actor {
     server: ServerConnection,
     commands: mpsc::UnboundedReceiver<Command>,
@@ -367,6 +433,10 @@ struct Actor {
     /// own, so search results don't hold them up.
     answers: Arc<Semaphore>,
     file_answers: Arc<Semaphore>,
+    /// Bounds how many indirect requests may queue waiting for a turn.
+    answer_waiters: Arc<Semaphore>,
+    file_answer_waiters: Arc<Semaphore>,
+    allow_private_peers: bool,
 }
 
 impl Actor {
@@ -450,14 +520,35 @@ impl Actor {
         port: u32,
         token: u32,
     ) {
+        if !matches!(kind, ConnectionType::Peer | ConnectionType::File) {
+            debug!(peer = username, ?kind, "ignoring indirect request with unsupported connection type");
+            return;
+        }
+        let Some(port) = u16::try_from(port).ok().filter(|&p| p != 0) else {
+            debug!(peer = username, port, "ignoring indirect request with invalid port");
+            return;
+        };
+        if !is_allowed_peer_ip(ip, self.allow_private_peers) {
+            debug!(peer = username, %ip, "ignoring indirect request to non-public address");
+            return;
+        }
+        let (turns, waiters) = match kind {
+            ConnectionType::File => (&self.file_answers, &self.file_answer_waiters),
+            _ => (&self.answers, &self.answer_waiters),
+        };
+        let Ok(queued) = Arc::clone(waiters).try_acquire_owned() else {
+            debug!(peer = username, "indirect connection queue full; refusing");
+            let _ = self
+                .internal_tx
+                .send(ServerRequest::CantConnectToPeer { token, username });
+            return;
+        };
         let events = self.events.clone();
         let internal = self.internal_tx.clone();
-        let turns = Arc::clone(match kind {
-            ConnectionType::File => &self.file_answers,
-            _ => &self.answers,
-        });
+        let turns = Arc::clone(turns);
+        let addr = SocketAddr::from((ip, port));
         tokio::spawn(async move {
-            let addr = SocketAddr::from((ip, u16::try_from(port).unwrap_or(0)));
+            let _queued = queued;
             let turn = tokio::time::timeout(ANSWER_TURN_TIMEOUT, turns.acquire_owned()).await;
             let Ok(Ok(slot)) = turn else {
                 debug!(peer = username, "too busy to connect to a peer that asked");
@@ -554,6 +645,44 @@ impl Actor {
                 };
                 self.emit(SessionEvent::Peer(peer)).await;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_non_public_peer_ips_by_default() {
+        for ip in [
+            [0, 0, 0, 0],
+            [0, 1, 2, 3],
+            [10, 0, 0, 1],
+            [100, 64, 0, 1],
+            [127, 0, 0, 1],
+            [169, 254, 169, 254],
+            [172, 16, 0, 1],
+            [192, 0, 0, 1],
+            [192, 0, 2, 1],
+            [192, 168, 1, 1],
+            [198, 18, 0, 1],
+            [224, 0, 0, 1],
+            [240, 0, 0, 1],
+            [255, 255, 255, 255],
+        ] {
+            let ip = Ipv4Addr::from(ip);
+            assert!(!is_allowed_peer_ip(ip, false), "{ip} should be blocked");
+        }
+        assert!(is_allowed_peer_ip(Ipv4Addr::new(91, 89, 1, 2), false));
+        assert!(is_allowed_peer_ip(Ipv4Addr::LOCALHOST, true));
+        assert!(!is_allowed_peer_ip(Ipv4Addr::UNSPECIFIED, true));
+    }
+
+    #[test]
+    fn random_token_is_nonzero() {
+        for _ in 0..32 {
+            assert_ne!(random_token(), 0);
         }
     }
 }

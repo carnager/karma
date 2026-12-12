@@ -10,8 +10,11 @@ use super::{Daemon, DaemonError, lock};
 /// Longest message we send, in bytes.
 const MAX_SENT: usize = 4096;
 
-/// Longest message we keep, in characters.
-const MAX_KEPT: usize = 16 * 1024;
+/// Longest message we keep, in UTF-8 bytes.
+const MAX_KEPT_BYTES: usize = 4096;
+
+/// Maximum stored private messages kept per conversation.
+const MAX_MESSAGES_PER_CONVERSATION: usize = 5_000;
 
 /// Messages per page.
 const PAGE: u32 = 200;
@@ -114,8 +117,15 @@ impl Daemon {
         } else if self.is_blocked(username) {
             debug!(username, "ignoring a message from a blocked user");
         } else {
-            let text: String = text.chars().take(MAX_KEPT).collect();
-            let saved = lock(&self.store).receive_message(username, id, at, &text);
+            let text = truncate_utf8(text, MAX_KEPT_BYTES);
+            let saved = {
+                let store = lock(&self.store);
+                let saved = store.receive_message(username, id, at, text);
+                if matches!(saved, Ok(Some(_))) {
+                    let _ = store.prune_conversation(username, MAX_MESSAGES_PER_CONVERSATION);
+                }
+                saved
+            };
             match saved {
                 Ok(Some(saved)) => self.publish(api::Event::Message(message(saved))),
                 Ok(None) => debug!(username, "the server repeated a message"),
@@ -130,4 +140,12 @@ impl Daemon {
             let _ = client.session().send(ServerRequest::MessageAcked { id });
         }
     }
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    let mut end = s.len().min(max_bytes);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }

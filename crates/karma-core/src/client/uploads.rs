@@ -36,6 +36,15 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
 
 const CHUNK: usize = 64 * 1024;
 
+/// Maximum unfinished uploads held in memory across all peers combined.
+const MAX_GLOBAL_QUEUED_UPLOADS: usize = 5_000;
+
+/// Maximum finished upload entries kept in memory before older ones are evicted.
+const MAX_FINISHED_UPLOADS: usize = 200;
+
+/// Maximum byte length kept from a peer-supplied error/denial reason.
+pub(super) const MAX_REASON_BYTES: usize = 256;
+
 pub type UploadId = u64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,17 +156,24 @@ impl Actor {
             return Err(NOT_SHARED.to_owned());
         };
         let local = file.local.clone();
-        let mut queued = 0;
+        let mut user_queued = 0;
+        let mut total_queued = 0;
         for upload in self.uploads.list.values() {
-            if upload.username != username || upload.state.is_finished() {
+            if upload.state.is_finished() {
+                continue;
+            }
+            total_queued += 1;
+            if upload.username != username {
                 continue;
             }
             if upload.path == path {
                 return Ok(()); // already queued or running
             }
-            queued += 1;
+            user_queued += 1;
         }
-        if queued >= self.config.max_queued_uploads_per_user {
+        if user_queued >= self.config.max_queued_uploads_per_user
+            || total_queued >= MAX_GLOBAL_QUEUED_UPLOADS
+        {
             return Err("Too many files".to_owned());
         }
         let id = self.uploads.next_id;
@@ -179,6 +195,9 @@ impl Actor {
     }
 
     pub(super) fn on_place_in_queue_request(&mut self, username: &str, path: String) {
+        if self.people.blocked.contains(username) {
+            return;
+        }
         let place = self
             .upload_queue()
             .position(|(_, u)| u.username == username && u.path == path);
@@ -215,6 +234,26 @@ impl Actor {
             .collect();
         for id in blocked {
             self.cancel_upload(id).await;
+        }
+    }
+
+    /// Cancels queued or running uploads whose files are no longer shared.
+    pub(super) async fn cancel_unshared_uploads(&mut self) {
+        let unshared: Vec<UploadId> = self
+            .uploads
+            .list
+            .iter()
+            .filter(|(_, u)| {
+                !u.state.is_finished()
+                    && self
+                        .shares
+                        .resolve(&u.path)
+                        .is_none_or(|file| file.local != u.local)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in unshared {
+            self.cancel_upload_with_reason(id, NOT_SHARED).await;
         }
     }
 
@@ -278,15 +317,27 @@ impl Actor {
 
     async fn offer_upload(&mut self, id: UploadId) {
         let token = self.session.next_token();
-        let Some(upload) = self.uploads.list.get_mut(&id) else {
+        let Some((username, path, local)) = self
+            .uploads
+            .list
+            .get(&id)
+            .map(|u| (u.username.clone(), u.path.clone(), u.local.clone()))
+        else {
             return;
         };
-        // The file may have changed since the scan.
-        let size = match tokio::fs::metadata(&upload.local).await {
-            Ok(meta) if meta.is_file() => meta.len(),
+        if self.people.blocked.contains(&username)
+            || self
+                .shares
+                .resolve(&path)
+                .is_none_or(|file| file.local != local)
+        {
+            self.cancel_upload_with_reason(id, NOT_SHARED).await;
+            return;
+        }
+        // The file may have changed (or been replaced by a symlink) since the scan.
+        let size = match tokio::fs::symlink_metadata(&local).await {
+            Ok(meta) if meta.file_type().is_file() => meta.len(),
             _ => {
-                let path = upload.path.clone();
-                let username = upload.username.clone();
                 let reason = "File read error.".to_owned();
                 self.send_to(
                     &username,
@@ -300,14 +351,15 @@ impl Actor {
                     .await;
             }
         };
-        upload.token = Some(token);
+        if let Some(upload) = self.uploads.list.get_mut(&id) {
+            upload.token = Some(token);
+        }
         let offer = PeerMessage::TransferRequest {
             direction: TransferDirection::Upload,
             token,
-            path: upload.path.clone(),
+            path,
             size: Some(size),
         };
-        let username = upload.username.clone();
         self.send_to(&username, offer);
         self.set_upload_state(id, UploadState::Starting { size })
             .await;
@@ -335,7 +387,7 @@ impl Actor {
             return;
         };
         if !allowed {
-            let reason = reason.unwrap_or_else(|| "Cancelled".to_owned());
+            let reason = truncate_reason(reason.as_deref().unwrap_or("Cancelled"));
             return self
                 .set_upload_state(id, UploadState::Failed { reason })
                 .await;
@@ -424,6 +476,10 @@ impl Actor {
 
     /// Stops an upload, telling the peer.
     pub(super) async fn cancel_upload(&mut self, id: UploadId) {
+        self.cancel_upload_with_reason(id, "Cancelled").await;
+    }
+
+    async fn cancel_upload_with_reason(&mut self, id: UploadId, reason: &str) {
         let Some(upload) = self.uploads.list.get_mut(&id) else {
             return;
         };
@@ -434,7 +490,7 @@ impl Actor {
             task.abort();
         }
         let (username, path) = (upload.username.clone(), upload.path.clone());
-        let reason = "Cancelled".to_owned();
+        let reason = reason.to_owned();
         self.send_to(&username, PeerMessage::UploadDenied { path, reason });
         self.set_upload_state(id, UploadState::Cancelled).await;
     }
@@ -451,11 +507,29 @@ impl Actor {
         if upload.state == state {
             return;
         }
-        if state.is_finished() || state.is_active() != upload.state.is_active() {
+        let finished = state.is_finished();
+        if finished || state.is_active() != upload.state.is_active() {
             self.uploads.changed = true;
         }
         upload.state = state;
         self.emit_upload(id).await;
+        if finished {
+            self.prune_finished_uploads();
+        }
+    }
+
+    fn prune_finished_uploads(&mut self) {
+        let finished: Vec<UploadId> = self
+            .uploads
+            .list
+            .iter()
+            .filter(|(_, u)| u.state.is_finished())
+            .map(|(id, _)| *id)
+            .collect();
+        let excess = finished.len().saturating_sub(MAX_FINISHED_UPLOADS);
+        for id in finished.into_iter().take(excess) {
+            self.uploads.list.remove(&id);
+        }
     }
 
     async fn emit_upload(&self, id: UploadId) {
@@ -477,7 +551,7 @@ async fn send_file(
     session: &Session,
     username: &str,
     token: u32,
-    local: &PathBuf,
+    local: &std::path::Path,
     size: u64,
     limiter: &Limiter,
     mut progress: impl FnMut(u64),
@@ -497,7 +571,11 @@ async fn send_file(
             "the peer asked to resume at {offset} of {size} bytes"
         ));
     }
-    let mut file = tokio::fs::File::open(local).await.map_err(io)?;
+    let mut file = open_upload_file(local).await.map_err(io)?;
+    let meta = file.metadata().await.map_err(io)?;
+    if !meta.is_file() {
+        return Err("shared path is not a regular file".to_owned());
+    }
     file.seek(SeekFrom::Start(offset)).await.map_err(io)?;
 
     let mut done = offset;
@@ -533,4 +611,38 @@ async fn send_file(
         debug!(peer = username, "downloader kept the connection open");
     }
     Ok(done - offset)
+}
+
+pub(super) fn truncate_reason(reason: &str) -> String {
+    let mut end = reason.len().min(MAX_REASON_BYTES);
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    reason[..end].to_owned()
+}
+
+/// Opens a shared file without following symlinks and without blocking on FIFOs.
+async fn open_upload_file(path: &std::path::Path) -> std::io::Result<tokio::fs::File> {
+    #[cfg(unix)]
+    {
+        let path = path.to_owned();
+        let std_file = tokio::task::spawn_blocking(move || {
+            use rustix::fs::{CWD, Mode, OFlags, openat};
+            let fd = openat(
+                CWD,
+                &path,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from)?;
+            Ok::<_, std::io::Error>(std::fs::File::from(fd))
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        Ok(tokio::fs::File::from_std(std_file))
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::fs::File::open(path).await
+    }
 }

@@ -50,6 +50,12 @@ const MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
 /// Events buffered per WebSocket before it counts as lagging.
 const EVENT_BUFFER: usize = 4096;
 
+/// Maximum finished uploads retained in memory.
+const MAX_FINISHED_UPLOADS: usize = 200;
+
+/// Maximum remote user picture size served over the API (2 MiB).
+const MAX_REMOTE_PICTURE: usize = 2 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
     pub session: SessionConfig,
@@ -341,10 +347,14 @@ impl Daemon {
     }
 
     pub fn remove_search(&self, id: u32) -> Result<(), DaemonError> {
-        lock(&self.searches)
-            .remove(&id)
-            .map(|_| ())
-            .ok_or(DaemonError::NotFound("search"))
+        let removed = lock(&self.searches).remove(&id);
+        if removed.is_none() {
+            return Err(DaemonError::NotFound("search"));
+        }
+        if let Some(client) = lock(&self.client).clone() {
+            let _ = client.remove_search(id);
+        }
+        Ok(())
     }
 
     // --- downloads ---
@@ -378,7 +388,8 @@ impl Daemon {
             let directory = lock(&self.paths)
                 .download
                 .join(local_folder(&path, new.root.as_deref()));
-            let request = DownloadRequest::new(new.username.clone(), path, directory);
+            let mut request = DownloadRequest::new(new.username.clone(), path, directory);
+            request.size = size;
             let get = |id| -> Result<_, DaemonError> {
                 lock(&self.store)
                     .download(id)?
@@ -510,10 +521,11 @@ impl Daemon {
             .as_deref()
             .map(settings::download_dir)
             .transpose()?;
+        let protected = self.protected_paths();
         let shares = update
             .share_directories
             .as_deref()
-            .map(settings::share_dirs)
+            .map(|dirs| settings::share_dirs(dirs, &protected))
             .transpose()?;
 
         let options = self.runtime.options().updated(update)?;
@@ -568,6 +580,28 @@ impl Daemon {
 
     pub fn list_directories(&self, path: Option<&str>) -> Result<api::DirListing, DaemonError> {
         settings::list(path)
+    }
+
+    /// Files and directories belonging to Karma itself that must never be
+    /// exposed via `share_directories`.
+    fn protected_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        if let Some(p) = &self.config.config_path {
+            paths.push(p.clone());
+        }
+        if let Some(p) = &self.config.cache_path {
+            paths.push(p.clone());
+        }
+        if let Some(p) = &self.config.picture_path {
+            paths.push(p.clone());
+        }
+        if let Ok(p) = karma_config::Config::default_path() {
+            paths.push(p);
+        }
+        if let Ok(p) = Store::default_path() {
+            paths.push(p);
+        }
+        paths
     }
 
     // --- shares ---
@@ -708,7 +742,7 @@ impl Daemon {
     }
 
     fn on_upload(&self, update: karma_core::UploadUpdate) {
-        let upload = {
+        let (upload, evicted) = {
             let mut uploads = lock(&self.uploads);
             if uploads.forgotten.contains(&update.id) {
                 return;
@@ -727,10 +761,31 @@ impl Daemon {
                 path: update.path,
                 state: convert::upload_state(&update.state),
             };
+            let finished = upload.state.is_finished();
             uploads.list.insert(id, upload.clone());
-            upload
+            let mut evicted = Vec::new();
+            if finished {
+                let finished_ids: Vec<u64> = uploads
+                    .list
+                    .iter()
+                    .filter(|(_, u)| u.state.is_finished())
+                    .map(|(k, _)| *k)
+                    .collect();
+                let excess = finished_ids.len().saturating_sub(MAX_FINISHED_UPLOADS);
+                for old_id in finished_ids.into_iter().take(excess) {
+                    uploads.list.remove(&old_id);
+                    evicted.push(old_id);
+                }
+                if !evicted.is_empty() {
+                    uploads.ids.retain(|_, ours| !evicted.contains(ours));
+                }
+            }
+            (upload, evicted)
         };
         self.publish(api::Event::Upload(upload));
+        for id in evicted {
+            self.publish(api::Event::UploadRemoved { id });
+        }
     }
 
     /// A session ended: its unfinished uploads ended with it.
@@ -781,7 +836,9 @@ impl Daemon {
             .user_info(username)
             .await
             .map_err(peer_error)?;
-        Ok(info.picture.filter(|p| !p.is_empty()))
+        Ok(info
+            .picture
+            .filter(|p| !p.is_empty() && p.len() <= MAX_REMOTE_PICTURE))
     }
 
     pub async fn shares(&self, username: &str) -> Result<api::Shares, DaemonError> {

@@ -2,7 +2,7 @@
 // WebSocket of events.
 
 import { SvelteMap } from "svelte/reactivity";
-import { ApiError, configure, eventsUrl, loadToken, putBytes, request, requestImage, saveToken } from "./api";
+import { ApiError, TOKEN_KEY, configure, eventsUrl, loadToken, putBytes, request, requestImage, saveToken } from "./api";
 import { desktop } from "./desktop.svelte";
 import { basename, folderName, isActive } from "./format";
 import type {
@@ -117,6 +117,13 @@ class Karma {
 
   constructor() {
     configure(this.token, () => this.logout());
+    if (typeof window !== "undefined") {
+      window.addEventListener("storage", (event) => {
+        if (event.key === TOKEN_KEY && !event.newValue && this.token) {
+          this.logout();
+        }
+      });
+    }
   }
 
   login(token: string): void {
@@ -134,6 +141,33 @@ class Karma {
     this.#closeSocket();
     if (this.#sampler) clearInterval(this.#sampler);
     this.#sampler = null;
+    if (this.#noticeTimer) clearTimeout(this.#noticeTimer);
+    this.#noticeTimer = null;
+    for (const timer of this.#wishTimers.values()) clearTimeout(timer);
+    this.#wishTimers.clear();
+    this.#rates.clear();
+    this.#uploadRates.clear();
+    this.status = null;
+    this.settings = null;
+    this.shares = null;
+    this.downloads.clear();
+    this.rates.clear();
+    this.uploads.clear();
+    this.uploadRates.clear();
+    this.searches = [];
+    this.results.clear();
+    this.conversations.clear();
+    this.threads.clear();
+    this.reading = null;
+    this.rooms.clear();
+    this.roomDetails.clear();
+    this.publicRooms = [];
+    this.inRoom = null;
+    this.users.clear();
+    this.wishes.clear();
+    this.wishResults.clear();
+    this.notice = null;
+    this.history = [];
     this.#started = false;
   }
 

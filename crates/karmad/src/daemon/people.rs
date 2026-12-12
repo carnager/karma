@@ -149,8 +149,18 @@ impl Daemon {
             user.blocked = update.blocked.unwrap_or(user.blocked);
             user.preferred = update.preferred.unwrap_or(user.preferred);
             store.save_user(&user)?;
+            if user.blocked {
+                store.delete_sources_for_user(username)?;
+            }
             user
         };
+        if user.blocked {
+            let mut searches = lock(&self.searches);
+            for entry in searches.values_mut() {
+                entry.results.retain(|r| r.username != username);
+                entry.files = entry.results.iter().map(|r| r.files.len()).sum();
+            }
+        }
         {
             let mut users = lock(&self.known.users);
             if user.is_plain() {

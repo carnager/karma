@@ -17,7 +17,7 @@ install=karma.install
 source=("karma::git+${KARMA_SRC:-https://github.com/carnager/karma.git}"
         karmad.service)
 sha256sums=('SKIP'
-            '34406b7bc8c1555a2cf38c65356456f21902c4e0fc7b071cae881ac065e1a413')
+            '728c19984ffe2c877d302413b08f94b38be4827b9b65763b16a583dd60bc59e0')
 # makepkg's LTO turns the bundled SQLite (C) into GCC bytecode that rustc's
 # linker can't read.
 options=(!lto)

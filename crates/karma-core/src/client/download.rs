@@ -5,11 +5,18 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use karma_proto::server::md5_hex;
-use tokio::fs::{self, File, OpenOptions};
+use tokio::fs::{self, File};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 use tokio::net::TcpStream;
 
 use super::limiter::Limiter;
+
+/// Maximum UTF-8 byte length for a sanitized filename before duplicate numbering
+/// or `.part` suffixes are appended.
+const MAX_BASE_NAME: usize = 220;
+
+/// Maximum duplicate numbering attempts (`name (1).ext`, …).
+const MAX_DUPLICATES: u32 = 10_000;
 
 /// How long the uploader may go without sending data.
 pub const STALL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -38,18 +45,21 @@ pub fn destination(dir: &Path, remote_path: &str) -> PathBuf {
 }
 
 /// The last component of a backslash-separated remote path, stripped of
-/// anything that could escape the target directory.
+/// anything that could escape the target directory, create hidden dotfiles,
+/// or collide with `.part` staging files.
 #[must_use]
 pub fn safe_file_name(remote_path: &str) -> String {
-    let base = remote_path
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or_default()
-        .replace('\0', "");
-    match base.trim() {
-        "" | "." | ".." => "unnamed".to_owned(),
-        _ => base,
+    let raw = remote_path.rsplit(['\\', '/']).next().unwrap_or_default();
+    let Some(mut base) = sanitize_component(raw, false) else {
+        return "unnamed".to_owned();
+    };
+    if Path::new(&base)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("part"))
+    {
+        base.push_str(".file");
     }
+    truncate_utf8(&base, MAX_BASE_NAME).to_owned()
 }
 
 /// The last folder of a backslash-separated remote path, made safe; `None`
@@ -58,13 +68,8 @@ pub fn safe_file_name(remote_path: &str) -> String {
 pub fn safe_folder_name(remote_path: &str) -> Option<String> {
     let mut parts = remote_path.rsplit(['\\', '/']);
     parts.next()?;
-    let folder = parts.next()?.replace('\0', "");
-    match folder.trim() {
-        "" | "." | ".." => None,
-        // Share root prefixes like `@@abcde` mean nothing locally.
-        f if f.starts_with("@@") => None,
-        _ => Some(folder),
-    }
+    let folder = parts.next()?;
+    sanitize_component(folder, true)
 }
 
 /// Where a remote file's folder is put below the download directory: under
@@ -94,9 +99,31 @@ pub fn local_folder(remote_path: &str, root: Option<&str>) -> PathBuf {
     }
     parts[parts.len() - keep.min(parts.len())..]
         .iter()
-        // Share root prefixes like `@@abcde` mean nothing locally.
-        .filter(|part| !matches!(part.trim(), "" | "." | "..") && !part.starts_with("@@"))
+        .filter_map(|part| sanitize_component(part, true))
         .collect()
+}
+
+/// Strips control characters, leading dots/whitespace, and share-root markers
+/// from a single path component.
+fn sanitize_component(raw: &str, skip_share_root: bool) -> Option<String> {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if skip_share_root && trimmed.starts_with("@@") {
+        return None;
+    }
+    let stripped = trimmed.trim_start_matches(|c: char| c == '.' || c.is_whitespace());
+    if stripped.is_empty() {
+        return None;
+    }
+    Some(truncate_utf8(stripped, MAX_BASE_NAME).to_owned())
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    let mut end = s.len().min(max_bytes);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// "CD1", "Disc 2" or "02".
@@ -165,13 +192,15 @@ pub(super) async fn receive(
     if let Some(dir) = final_path.parent() {
         fs::create_dir_all(dir).await.map_err(Local)?;
     }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(part)
-        .await
-        .map_err(Local)?;
-    let mut done = file.metadata().await.map_err(Local)?.len();
+    let mut file = open_part_file(part).await.map_err(Local)?;
+    let meta = file.metadata().await.map_err(Local)?;
+    if !meta.is_file() {
+        return Err(Local(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "partial download path is not a regular file",
+        )));
+    }
+    let mut done = meta.len();
     if done > size {
         // Not the same file anymore; start over.
         file.set_len(0).await.map_err(Local)?;
@@ -213,14 +242,129 @@ pub(super) async fn receive(
     drop(stream);
     progress(done);
 
-    let target = free_path(final_path).await;
-    fs::rename(part, &target).await.map_err(Local)?;
-    Ok(target)
+    commit_part(part, final_path).await.map_err(Local)
 }
 
-/// `path`, or `name (1).ext`, `name (2).ext`, … if it exists.
-async fn free_path(path: &Path) -> PathBuf {
-    if !exists(path).await {
+/// Opens `part` without following symlinks and without blocking on FIFOs.
+async fn open_part_file(part: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        let part = part.to_owned();
+        let std_file = tokio::task::spawn_blocking(move || open_part_unix(&part))
+            .await
+            .map_err(io::Error::other)??;
+        Ok(File::from_std(std_file))
+    }
+    #[cfg(not(unix))]
+    {
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(part)
+            .await
+    }
+}
+
+#[cfg(unix)]
+fn open_part_unix(part: &Path) -> io::Result<std::fs::File> {
+    use rustix::fs::{CWD, Mode, OFlags, openat};
+    let dir = part.parent().unwrap_or_else(|| Path::new("."));
+    let name = part
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing part filename"))?;
+    let dir_fd = openat(
+        CWD,
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let fd = openat(
+        &dir_fd,
+        name,
+        OFlags::WRONLY
+            | OFlags::CREATE
+            | OFlags::APPEND
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK
+            | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(io::Error::from)?;
+    Ok(std::fs::File::from(fd))
+}
+
+/// Atomically moves `part` to `final_path` (or a numbered duplicate) without
+/// clobbering existing files or following symlinks.
+async fn commit_part(part: &Path, final_path: &Path) -> io::Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        let part = part.to_owned();
+        let final_path = final_path.to_owned();
+        tokio::task::spawn_blocking(move || commit_part_unix(&part, &final_path))
+            .await
+            .map_err(io::Error::other)?
+    }
+    #[cfg(not(unix))]
+    {
+        let target = free_path(final_path).await?;
+        fs::rename(part, &target).await?;
+        Ok(target)
+    }
+}
+
+#[cfg(unix)]
+fn commit_part_unix(part: &Path, final_path: &Path) -> io::Result<PathBuf> {
+    use rustix::fs::{AtFlags, CWD, Mode, OFlags, linkat, openat, renameat, statat, unlinkat};
+    let dir = final_path.parent().unwrap_or_else(|| Path::new("."));
+    let part_name = part
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing part filename"))?;
+    let dir_fd = openat(
+        CWD,
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    for i in 0..=MAX_DUPLICATES {
+        let candidate = numbered_path(final_path, i);
+        let name = candidate
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing target name"))?;
+        match linkat(&dir_fd, part_name, &dir_fd, name, AtFlags::empty()) {
+            Ok(()) => {
+                let _ = unlinkat(&dir_fd, part_name, AtFlags::empty());
+                return Ok(candidate);
+            }
+            Err(err) if err == rustix::io::Errno::EXIST => {}
+            Err(
+                rustix::io::Errno::PERM
+                | rustix::io::Errno::OPNOTSUPP
+                | rustix::io::Errno::NOSYS
+                | rustix::io::Errno::XDEV,
+            ) => {
+                // Filesystem without hard-link support: check with lstat (never
+                // follows symlinks or opens FIFOs) and rename.
+                if statat(&dir_fd, name, AtFlags::SYMLINK_NOFOLLOW).is_ok() {
+                    continue;
+                }
+                renameat(&dir_fd, part_name, &dir_fd, name).map_err(io::Error::from)?;
+                return Ok(candidate);
+            }
+            Err(err) => return Err(io::Error::from(err)),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "too many duplicate filenames",
+    ))
+}
+
+/// `path` for `index == 0`, or `name (index).ext` clamped to 255 bytes.
+fn numbered_path(path: &Path, index: u32) -> PathBuf {
+    const MAX_NAME: usize = 255;
+    if index == 0 {
         return path.to_owned();
     }
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
@@ -228,17 +372,25 @@ async fn free_path(path: &Path) -> PathBuf {
         .extension()
         .map(|e| format!(".{}", e.to_string_lossy()))
         .unwrap_or_default();
-    for i in 1.. {
-        let candidate = path.with_file_name(format!("{stem} ({i}){ext}"));
-        if !exists(&candidate).await {
-            return candidate;
-        }
-    }
-    unreachable!("an unbounded range always yields a free name")
+    let suffix = format!(" ({index}){ext}");
+    let max_stem = MAX_NAME.saturating_sub(suffix.len());
+    let stem = truncate_utf8(&stem, max_stem);
+    path.with_file_name(format!("{stem}{suffix}"))
 }
 
-async fn exists(path: &Path) -> bool {
-    File::open(path).await.is_ok()
+/// `path`, or `name (1).ext`, `name (2).ext`, … if it exists.
+#[cfg(any(not(unix), test))]
+async fn free_path(path: &Path) -> io::Result<PathBuf> {
+    for i in 0..=MAX_DUPLICATES {
+        let candidate = numbered_path(path, i);
+        if fs::symlink_metadata(&candidate).await.is_err() {
+            return Ok(candidate);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "too many duplicate filenames",
+    ))
 }
 
 #[cfg(test)]
@@ -319,8 +471,42 @@ mod tests {
     async fn free_path_numbers_duplicates() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.flac");
-        assert_eq!(free_path(&path).await, path);
+        assert_eq!(free_path(&path).await.unwrap(), path);
         fs::write(&path, b"x").await.unwrap();
-        assert_eq!(free_path(&path).await, dir.path().join("a (1).flac"));
+        assert_eq!(
+            free_path(&path).await.unwrap(),
+            dir.path().join("a (1).flac")
+        );
+    }
+
+    #[test]
+    fn strips_dotfiles_and_part_extension() {
+        assert_eq!(safe_file_name("M\\.bashrc"), "bashrc");
+        assert_eq!(safe_file_name("M\\ .bashrc"), "bashrc");
+        assert_eq!(safe_file_name("M\\..."), "unnamed");
+        assert_eq!(safe_file_name("M\\a.flac.deadbeef.part"), "a.flac.deadbeef.part.file");
+        assert_eq!(safe_folder_name("M\\.ssh\\a.flac").as_deref(), Some("ssh"));
+        assert_eq!(local_folder("M\\.config\\ .ssh\\a.flac", Some("M")), Path::new("M/config/ssh"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refuses_symlink_part_and_never_clobbers_symlink_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, b"secret").await.unwrap();
+
+        let symlink_part = dir.path().join("a.flac.12345678.part");
+        std::os::unix::fs::symlink(&victim, &symlink_part).unwrap();
+        assert!(open_part_file(&symlink_part).await.is_err());
+
+        // A dangling or live symlink at final_path must not be overwritten.
+        let part = dir.path().join("real.12345678.part");
+        fs::write(&part, b"payload").await.unwrap();
+        let target = dir.path().join("song.flac");
+        std::os::unix::fs::symlink(&victim, &target).unwrap();
+        let landed = commit_part(&part, &target).await.unwrap();
+        assert_eq!(landed, dir.path().join("song (1).flac"));
+        assert_eq!(fs::read(&victim).await.unwrap(), b"secret");
     }
 }

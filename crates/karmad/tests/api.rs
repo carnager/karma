@@ -35,6 +35,7 @@ fn config(server: SocketAddr, download_dir: &std::path::Path) -> DaemonConfig {
             listen_port: 0,
             login_timeout: TIMEOUT,
             max_pending_peers: karma_core::session::DEFAULT_MAX_PENDING_PEERS,
+            allow_private_peers: true,
         },
         client: ClientConfig::default(),
         port_mapping: false,
@@ -563,6 +564,8 @@ async fn user_info_and_picture() {
     let response = request.await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["content-type"], "image/png");
+    assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(response.headers()["cache-control"], "no-store");
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(bytes.to_vec(), png);
 }
@@ -600,10 +603,17 @@ async fn serves_the_web_ui_next_to_the_api() {
     assert_eq!(root.status(), route.status());
     let root_type = root.headers()["content-type"].to_str().unwrap().to_owned();
     assert!(root_type.starts_with("text/html"), "{root_type}");
+    assert_eq!(root.headers()["x-frame-options"], "DENY");
+    assert_eq!(
+        root.headers()["content-security-policy"],
+        "frame-ancestors 'none'"
+    );
+    assert_eq!(root.headers()["x-content-type-options"], "nosniff");
     assert_eq!(
         get("/assets/missing-1234.js").await.status(),
         StatusCode::NOT_FOUND
     );
+    assert_eq!(get("/../Cargo.toml").await.status(), StatusCode::NOT_FOUND);
     // The API still requires the token.
     assert_eq!(
         get("/api/v1/status").await.status(),

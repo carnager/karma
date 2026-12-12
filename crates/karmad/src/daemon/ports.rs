@@ -20,6 +20,9 @@ const RETRY: Duration = Duration::from_secs(300);
 /// How long shutting down waits for the router to take a forward back.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Overall upper bound on one port-mapping attempt (NAT-PMP + UPnP).
+const MAP_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub(super) struct Ports {
     enabled: AtomicBool,
     /// The port to have forwarded.
@@ -116,8 +119,20 @@ impl Daemon {
                 }
                 continue;
             };
-            // Also renews a forward we have.
-            let again = match self.config.mapper.map(port).await {
+            // Also renews a forward we have; abort promptly if port mapping is
+            // turned off or the daemon is shutting down.
+            let mapped = tokio::select! {
+                result = tokio::time::timeout(MAP_TIMEOUT, self.config.mapper.map(port)) => {
+                    result.unwrap_or_else(|_| Err(MapError::Failed("timed out asking the router".into())))
+                }
+                changed = wanted.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+            };
+            let again = match mapped {
                 Ok(new) => {
                     if let Some(old) = mapping.take()
                         && old.external_port != new.external_port

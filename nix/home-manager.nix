@@ -24,6 +24,13 @@ in
   // common.options;
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = !(cfg.settings ? soulseek && cfg.settings.soulseek ? password);
+        message = "services.karmad.settings.soulseek.password must not be set because it would be written to the world-readable Nix store; use services.karmad.passwordFile instead.";
+      }
+    ];
+
     home.packages = [ cfg.package ];
 
     systemd.user.services.karmad = {
@@ -43,6 +50,7 @@ in
         ExecStart = lib.getExe cfg.package;
         Restart = "on-failure";
         RestartSec = 10;
+        UMask = "0077";
       };
       Install.WantedBy = [ "default.target" ];
     };

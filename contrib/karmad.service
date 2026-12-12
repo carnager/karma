@@ -12,6 +12,8 @@ After=network-online.target
 ExecStart=%h/.cargo/bin/karmad
 Restart=on-failure
 RestartSec=10
+UMask=0077
+NoNewPrivileges=yes
 
 [Install]
 WantedBy=default.target

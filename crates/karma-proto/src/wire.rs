@@ -89,9 +89,12 @@ impl<'a> Reader<'a> {
         mut item: impl FnMut(&mut Self) -> Result<T, DecodeError>,
     ) -> Result<Vec<T>, DecodeError> {
         let count = self.u32()? as usize;
-        // Every item takes at least one byte, so a hostile count can't make
-        // us allocate more than the payload size.
-        let mut items = Vec::with_capacity(count.min(self.remaining()));
+        // Bound initial pre-allocation by both payload headroom in bytes and
+        // a small constant ceiling so a hostile count cannot trigger an OOM
+        // abort via `count * size_of::<T>()` before items are actually parsed.
+        let max_by_bytes = self.remaining() / std::mem::size_of::<T>().max(1);
+        let initial_cap = count.min(max_by_bytes).min(1024);
+        let mut items = Vec::with_capacity(initial_cap);
         for _ in 0..count {
             items.push(item(self)?);
         }
@@ -291,6 +294,19 @@ mod tests {
     fn hostile_list_count_does_not_overallocate() {
         let mut r = Reader::new(&[0xff, 0xff, 0xff, 0xff]);
         assert!(r.list(Reader::u32).is_err());
+
+        // Large payload with hostile count for a 72-byte item must not pre-allocate gigabytes.
+        let mut buf = vec![0u8; 64 * 1024];
+        buf[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut r = Reader::new(&buf);
+        let err = r.list(|r| -> Result<[u8; 72], DecodeError> {
+            let s = r.string()?;
+            if s.len() > 72 {
+                return Err(DecodeError::Invalid("too long"));
+            }
+            Ok([0u8; 72])
+        });
+        assert!(err.is_err());
     }
 
     #[test]

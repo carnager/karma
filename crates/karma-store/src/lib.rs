@@ -102,6 +102,7 @@ const MIGRATIONS: &[&str] = &[
         note      TEXT NOT NULL
     ) WITHOUT ROWID;
     CREATE TABLE rooms (name TEXT PRIMARY KEY) WITHOUT ROWID;",
+    "CREATE INDEX messages_user_read_id ON messages (username, read, id);",
 ];
 
 #[derive(Debug, Error)]
@@ -136,7 +137,8 @@ pub struct StoredDownload {
 
 const DOWNLOAD: &str = "SELECT d.*,
         (SELECT count(*) FROM download_sources s WHERE s.download_id = d.id
-            AND (s.username <> d.username OR s.path <> d.path)) AS sources
+            AND (s.username <> d.username OR s.path <> d.path)
+            AND NOT EXISTS (SELECT 1 FROM users u WHERE u.username = s.username AND u.blocked = 1)) AS sources
     FROM downloads d";
 
 pub struct Store {
@@ -279,11 +281,56 @@ fn connect(path: &Path) -> Result<Connection, StoreError> {
             path: dir.to_owned(),
             source,
         })?;
+        restrict_dir(dir);
     }
-    migrate(Connection::open(path)?)
+    precreate_private(path);
+    let conn = migrate(Connection::open(path)?)?;
+    restrict_db_files(path);
+    Ok(conn)
 }
 
+#[cfg(unix)]
+fn restrict_dir(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn restrict_dir(_dir: &Path) {}
+
+#[cfg(unix)]
+fn precreate_private(path: &Path) {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let _ = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path);
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn precreate_private(_path: &Path) {}
+
+#[cfg(unix)]
+fn restrict_db_files(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::Permissions::from_mode(0o600);
+    let _ = fs::set_permissions(path, mode.clone());
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let _ = fs::set_permissions(&wal, mode.clone());
+    let mut shm = path.as_os_str().to_os_string();
+    shm.push("-shm");
+    let _ = fs::set_permissions(&shm, mode);
+}
+
+#[cfg(not(unix))]
+fn restrict_db_files(_path: &Path) {}
+
 fn migrate(mut conn: Connection) -> Result<Connection, StoreError> {
+    let _ = conn.pragma_update(None, "auto_vacuum", "INCREMENTAL");
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -501,9 +548,9 @@ fn read_download(row: &Row<'_>) -> rusqlite::Result<StoredDownload> {
             path: row.get("path")?,
             directory: PathBuf::from(row.get::<_, String>("directory")?),
             save_as: row.get("save_as")?,
-            // Someone's file may have changed since we saw it. Another
-            // source's has to be the very same.
-            size: expected_size.filter(|_| origin.is_some()),
+            // Enforce expected_size for both primary and alternate sources so a
+            // peer cannot substitute a wildly larger file on offer or restart.
+            size: expected_size,
         },
         state,
         expected_size,
@@ -726,5 +773,17 @@ mod tests {
             .record(&update(&store, 42, DownloadState::Cancelled))
             .unwrap();
         assert!(store.download(42).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restricts_state_dir_and_database_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let db = state.join("karma.db");
+        let _store = Store::open(&db).unwrap();
+        assert_eq!(fs::metadata(&state).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&db).unwrap().permissions().mode() & 0o777, 0o600);
     }
 }
