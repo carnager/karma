@@ -91,6 +91,41 @@
     return undefined;
   }
 
+  function stateReason(d: Download): string | undefined {
+    const s = d.state;
+    if ((s.state === "failed" || s.state === "unreachable") && s.reason) return s.reason;
+    return undefined;
+  }
+
+  function groupIssue(downloads: Download[]): { tone: string; text: string; full: string } | null {
+    const collect = (kind: "failed" | "unreachable") => {
+      const reasons: string[] = [];
+      for (const d of downloads) {
+        if (d.state.state === kind && d.state.reason && !reasons.includes(d.state.reason)) {
+          reasons.push(d.state.reason);
+        }
+      }
+      return reasons;
+    };
+    const failed = collect("failed");
+    if (failed.length > 0) {
+      return {
+        tone: "text-err",
+        text: failed.length === 1 ? failed[0]! : `${failed[0]} (+${failed.length - 1} more)`,
+        full: failed.join(" · "),
+      };
+    }
+    const unreachable = collect("unreachable");
+    if (unreachable.length > 0) {
+      return {
+        tone: "text-warn",
+        text: unreachable.length === 1 ? unreachable[0]! : `${unreachable[0]} (+${unreachable.length - 1} more)`,
+        full: unreachable.join(" · "),
+      };
+    }
+    return null;
+  }
+
   function retryAll(downloads: Download[]) {
     for (const d of downloads) {
       if (d.state.state === "failed" || d.state.state === "cancelled") void karma.retryDownload(d.id);
@@ -209,6 +244,7 @@
         {@const transferring = group.downloads.filter((d) => d.state.state === "transferring")}
         {@const groupRate = transferring.reduce((a, d) => a + (karma.rates.get(d.id) ?? 0), 0)}
         {@const finished = group.active === 0}
+        {@const issue = !expanded ? groupIssue(group.downloads) : null}
         <article class="card overflow-hidden">
           <div class="relative flex items-center gap-3 px-3 py-3 transition-colors hover:bg-surface-2/40">
             <button
@@ -252,6 +288,9 @@
                   {/if}
                 </span>
               </div>
+              {#if issue}
+                <p class="mt-1 truncate text-[12px] {issue.tone}" title={issue.full}>{issue.text}</p>
+              {/if}
             </div>
             <div class="relative flex shrink-0 gap-0.5">
               {#if pending(group.downloads).length > 0}
@@ -284,6 +323,7 @@
             <ul class="border-t border-line bg-surface-2/40">
               {#each group.downloads as d (d.id)}
                 {@const rate = karma.rates.get(d.id)}
+                {@const reason = stateReason(d)}
                 <li class="grid grid-cols-[1fr_auto] items-center gap-x-3 border-b border-line/60 px-3 py-1.5 pl-10 text-[13px] last:border-0 sm:grid-cols-[1fr_10rem_15rem_auto]">
                   <span class="min-w-0">
                     <span class="block truncate" title={d.path}>{savedName(d)}</span>
@@ -291,6 +331,9 @@
                       <span class="block truncate text-[11px] text-muted">
                         from {d.username}{d.origin ? ` instead of ${d.origin.username}` : ""}
                       </span>
+                    {/if}
+                    {#if reason}
+                      <span class="hidden text-[12px] leading-snug break-words sm:block {stateClass(d)}">{reason}</span>
                     {/if}
                   </span>
                   <span class="hidden sm:block">
@@ -322,8 +365,8 @@
                       <Icon name="x" size={14} />
                     </button>
                   </span>
-                  <span class="num col-span-2 truncate text-[12px] sm:hidden {stateClass(d)}">
-                    {stateLabel(d.state)}{#if d.state.state === "transferring"}&nbsp;· {Math.round(fraction(d) * 100)}%{/if}
+                  <span class="num col-span-2 text-[12px] break-words sm:hidden {stateClass(d)}">
+                    {stateLabel(d.state)}{#if d.state.state === "transferring"}&nbsp;· {Math.round(fraction(d) * 100)}%{:else if reason}: {reason}{/if}
                   </span>
                 </li>
               {/each}

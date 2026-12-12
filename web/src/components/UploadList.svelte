@@ -109,7 +109,9 @@
               >
                 <Icon name="x" size={14} />
               </button>
-              <span class="num col-span-2 truncate text-[12px] sm:hidden {tone(s)}">{label(s)}</span>
+              <span class="num col-span-2 text-[12px] break-words sm:hidden {tone(s)}">
+                {label(s)}{#if s.state === "failed" && s.reason}: {s.reason}{/if}
+              </span>
             </li>
           {/each}
         </ul>
