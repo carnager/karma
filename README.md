@@ -3,7 +3,7 @@
 Karma is a Soulseek client in two parts. `karmad` is a daemon that stays
 logged in, runs your transfers and shares your folders. You control it from a
 web UI that's built into it, or from your own scripts: the UI uses the same
-HTTP and WebSocket API as everything else. A native desktop client is planned.
+HTTP and WebSocket API as everything else.
 
 It's written from scratch in Rust, with the UI in Svelte.
 
@@ -223,13 +223,6 @@ working with Nicotine+, SoulseekQt and slskd matters more.
 
 Karma logs in as version 177, which is meant for experimental clients. It
 doesn't have a version number of its own yet.
-
-### Missing so far
-
-- The native client, and the Rust client library (`karma-client`) it will use.
-- The upload queue is lost when karmad restarts. Others have to ask again.
-- In the distributed search network, Karma is only a leaf: it answers searches
-  but doesn't pass them on.
 
 ## License
 
