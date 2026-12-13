@@ -15,6 +15,28 @@
   type WishTab = "all" | "new" | "found" | "waiting" | "paused";
   type WishSort = "newest" | "results" | "name" | "searched" | "oldest";
 
+  const WISH_SORT_KEY = "karma.wishlist.sort";
+  const RESULT_SORT_KEY = "karma.wishlist.resultSort";
+  const WISH_SORTS: readonly WishSort[] = ["newest", "results", "name", "searched", "oldest"];
+  const RESULT_SORTS: readonly Sort[] = ["best", "quality", "speed", "size", "name"];
+
+  function loadChoice<T extends string>(key: string, valid: readonly T[], fallback: T): T {
+    try {
+      const saved = localStorage.getItem(key);
+      return saved && (valid as readonly string[]).includes(saved) ? (saved as T) : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  function saveChoice(key: string, value: string): void {
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+      // Private mode: the choice lasts until the page closes.
+    }
+  }
+
   let query = $state("");
   let lossless = $state(false);
   let paused = $state(false);
@@ -23,7 +45,7 @@
   // Sidebar wishlist filters & stable sort (never re-sorts on click).
   let wishFilter = $state("");
   let wishTab = $state<WishTab>("all");
-  let wishSort = $state<WishSort>("newest");
+  let wishSort = $state<WishSort>(loadChoice(WISH_SORT_KEY, WISH_SORTS, "newest"));
   /** Wishes opened while viewing the "New" tab stay listed so they don't vanish under the cursor. */
   let seenInNewTab = $state.raw<Set<number>>(new Set());
 
@@ -35,9 +57,12 @@
   let bitDepth = $state(0);
   let freeOnly = $state(false);
   let newOnly = $state(false);
-  let sort = $state<Sort>("best");
+  let sort = $state<Sort>(loadChoice(RESULT_SORT_KEY, RESULT_SORTS, "best"));
   let merge = $state(true);
   let shown = $state(PAGE);
+
+  $effect(() => saveChoice(WISH_SORT_KEY, wishSort));
+  $effect(() => saveChoice(RESULT_SORT_KEY, sort));
 
   /** Users whose results were new when this wish was opened. */
   let fresh = $state.raw<Set<string>>(new Set());
@@ -354,7 +379,7 @@
       </Empty>
     </div>
   {:else}
-    <div class="mt-5 grid items-start gap-4 max-md:mt-0 md:grid-cols-[20rem_minmax(0,1fr)]">
+    <div class="mt-5 grid items-start gap-4 max-md:mt-0 md:grid-cols-[22rem_minmax(0,1fr)]">
       <aside
         class="card flex flex-col overflow-hidden md:sticky md:top-5 md:max-h-[calc(100vh-2.5rem)] {wish
           ? 'max-md:hidden'
@@ -394,7 +419,7 @@
               <option value="oldest">Oldest</option>
             </select>
           </div>
-          <div class="flex flex-wrap gap-1" role="radiogroup" aria-label="Show wishes">
+          <div class="flex flex-nowrap items-center gap-0.5 overflow-x-auto" role="radiogroup" aria-label="Show wishes">
             {#each [
               ["all", "All", wishCounts.all],
               ["new", "New", wishCounts.new],
@@ -406,7 +431,7 @@
                 type="button"
                 role="radio"
                 aria-checked={wishTab === value}
-                class="inline-flex h-6 items-center gap-1 rounded-md px-2 text-[12px] transition-colors {wishTab === value
+                class="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11.5px] whitespace-nowrap transition-colors {wishTab === value
                   ? 'bg-surface-2 font-medium text-fg'
                   : 'text-muted hover:bg-surface-2/60 hover:text-fg'}"
                 onclick={() => (wishTab = value)}
