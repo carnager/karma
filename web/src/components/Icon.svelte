@@ -38,6 +38,8 @@
     down: "M12 5v14m0 0 6-6m-6 6-6-6",
     plus: "M12 5v14M5 12h14",
     home: "M4 11.5 12 5l8 6.5V19a1 1 0 0 1-1 1h-4v-5h-6v5H5a1 1 0 0 1-1-1Z",
+    pause: "M9 5v14M15 5v14",
+    play: "M7 5.5 19 12 7 18.5Z",
   } as const;
   export type IconName = keyof typeof paths;
 </script>

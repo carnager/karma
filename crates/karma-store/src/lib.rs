@@ -103,6 +103,7 @@ const MIGRATIONS: &[&str] = &[
     ) WITHOUT ROWID;
     CREATE TABLE rooms (name TEXT PRIMARY KEY) WITHOUT ROWID;",
     "CREATE INDEX messages_user_read_id ON messages (username, read, id);",
+    "ALTER TABLE wishes ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;",
 ];
 
 #[derive(Debug, Error)]

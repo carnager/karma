@@ -6,6 +6,7 @@ mod people;
 mod ports;
 mod rooms;
 mod sources;
+mod timers;
 mod watch;
 mod wishes;
 
@@ -41,6 +42,7 @@ use people::Known;
 use ports::Ports;
 use rooms::Rooms;
 use sources::Sources;
+use timers::Timers;
 use wishes::Wishes;
 
 /// First pause before reconnecting; doubles up to [`MAX_RETRY_DELAY`].
@@ -161,6 +163,7 @@ pub struct Daemon {
     ports: Ports,
     wishes: Wishes,
     sources: Sources,
+    timers: Timers,
     runtime: Runtime,
     known: Known,
     rooms: Rooms,
@@ -225,6 +228,7 @@ impl Daemon {
         Arc::new(Self {
             ports: Ports::new(config.port_mapping),
             sources: Sources::new(config.switch_sources),
+            timers: Timers::default(),
             runtime: Runtime::new(config.options.clone(), config.picture_path.clone()),
             known: Known::default(),
             rooms: Rooms::default(),
@@ -909,12 +913,16 @@ impl Daemon {
                 }
             };
             if retry {
+                self.timers
+                    .set_reconnect(Some(unix_now().saturating_add(delay.as_secs())));
                 tokio::select! {
                     () = tokio::time::sleep(delay) => {}
                     () = self.reconnect.notified() => {}
                 }
+                self.timers.set_reconnect(None);
                 delay = (delay * 2).min(MAX_RETRY_DELAY);
             } else {
+                self.timers.set_reconnect(None);
                 self.reconnect.notified().await;
                 delay = FIRST_RETRY_DELAY;
             }

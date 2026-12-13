@@ -11,7 +11,7 @@ use karma_proto::server::ServerRequest;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
-use super::{Daemon, lock};
+use super::{Daemon, lock, unix_now};
 
 /// Pause before asking a router again that didn't open the port. It may be
 /// restarting, or someone changes its settings.
@@ -110,6 +110,7 @@ impl Daemon {
         loop {
             let port = *wanted.borrow_and_update();
             let Some(port) = port else {
+                self.timers.set_port_mapping(None);
                 if let Some(mapping) = mapping.take() {
                     self.unmap(&mapping).await;
                 }
@@ -119,6 +120,7 @@ impl Daemon {
                 }
                 continue;
             };
+            self.timers.set_port_mapping(None);
             // Also renews a forward we have; abort promptly if port mapping is
             // turned off or the daemon is shutting down.
             let mapped = tokio::select! {
@@ -132,7 +134,7 @@ impl Daemon {
                     continue;
                 }
             };
-            let again = match mapped {
+            let (again, kind) = match mapped {
                 Ok(new) => {
                     if let Some(old) = mapping.take()
                         && old.external_port != new.external_port
@@ -143,21 +145,25 @@ impl Daemon {
                     self.ports.held.send_replace(!new.existed());
                     self.mapped(port, &new);
                     mapping = Some(new);
-                    again
+                    (again, "renew")
                 }
                 Err(error) => {
                     // A forward we had stays to be taken back: the router
                     // may just not answer right now.
                     self.not_mapped(port, &error);
-                    RETRY
+                    (RETRY, "retry")
                 }
             };
+            self.timers
+                .set_port_mapping(Some((unix_now().saturating_add(again.as_secs()), kind)));
             tokio::select! {
                 () = tokio::time::sleep(again) => {}
                 changed = wanted.changed() => if changed.is_err() {
+                    self.timers.set_port_mapping(None);
                     return;
                 },
             }
+            self.timers.set_port_mapping(None);
         }
     }
 

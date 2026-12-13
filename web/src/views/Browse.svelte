@@ -29,6 +29,7 @@
   /** Paths of the unfolded folders in the tree. */
   let unfolded = $state.raw<Set<string>>(new Set());
   let shown = $state(LIMIT);
+  let filesPane = $state<HTMLElement | null>(null);
 
   // Load whenever the route names a user.
   $effect(() => {
@@ -86,14 +87,22 @@
     }
   }
 
+  function revealFiles() {
+    if (typeof window !== "undefined" && window.matchMedia("(max-width: 767px)").matches) {
+      filesPane?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }
+
   /** Shows a folder's files, and unfolds the tree down to it. */
-  function select(folder: Folder | null) {
+  function select(folder: Folder | null, scroll = false) {
     selected = folder;
     node = null;
+    confirming = false;
     if (!folder) return;
     const open = new Set(unfolded);
     for (let path = dirname(folder.path); path; path = dirname(path)) open.add(path);
     unfolded = open;
+    if (scroll) revealFiles();
   }
 
   function toggle(path: string) {
@@ -107,6 +116,7 @@
     node = picked;
     confirming = false;
     if (picked.children.length) toggle(picked.path);
+    else revealFiles();
   }
 
   /** Files in a folder and everything below it. */
@@ -129,6 +139,27 @@
     }
     confirming = false;
     void karma.download(username, missing, node.path);
+  }
+
+  function downloadFolder(folder: Folder) {
+    if (!username) return;
+    const files = folder.files.filter((f) => !karma.isQueued(username, f.path));
+    if (files.length === 0) return;
+    void karma.download(username, files);
+  }
+
+  function downloadNode(n: TreeNode) {
+    if (!username) return;
+    const files = below(n).filter((f) => !karma.isQueued(username, f.path));
+    if (files.length === 0) return;
+    if (files.length > MANY) {
+      selected = n.folder;
+      node = n;
+      confirming = true;
+      revealFiles();
+      return;
+    }
+    void karma.download(username, files, n.children.length > 0 ? n.path : undefined);
   }
 
   const person = $derived(username ? karma.users.get(username) : undefined);
@@ -298,7 +329,7 @@
       Couldn't browse {username}: {error}
     </div>
   {:else if shares}
-    <div class="mt-5 grid min-h-0 flex-1 gap-3 md:grid-rows-[minmax(0,1fr)] md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
+    <div class="mt-5 grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] gap-3 md:grid-rows-[minmax(0,1fr)] md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
       <section class="card flex max-h-[55vh] min-h-64 flex-col overflow-hidden md:max-h-none" aria-label="Folders">
         <div class="relative border-b border-line p-2">
           <Icon name="filter" size={14} class="pointer-events-none absolute top-1/2 left-4.5 -translate-y-1/2 text-muted" />
@@ -307,13 +338,12 @@
         <ul class="flex-1 overflow-y-auto p-1.5 text-[13px]">
           {#if filter.trim()}
             {#each matches.slice(0, shown) as folder (folder.path)}
-              <li>
+              {@const allQueued = !!username && folder.files.every((f) => karma.isQueued(username, f.path))}
+              <li class="group flex items-center rounded-lg {selected === folder ? 'bg-accent-soft' : 'hover:bg-surface-2'}">
                 <button
-                  class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left {selected === folder
-                    ? 'bg-accent-soft'
-                    : 'hover:bg-surface-2'}"
+                  class="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left"
                   aria-current={selected === folder}
-                  onclick={() => select(folder)}
+                  onclick={() => select(folder, true)}
                 >
                   <Icon name="folder" size={15} class={selected === folder ? "text-accent" : "text-muted"} />
                   <span class="min-w-0 flex-1">
@@ -321,6 +351,16 @@
                     <span class="block truncate text-[11px] text-muted">{displayPath(folder.path)}</span>
                   </span>
                   <span class="num shrink-0 text-[11px] text-muted">{folder.files.length}</span>
+                </button>
+                <button
+                  type="button"
+                  class="icon-btn mr-1 shrink-0 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 max-md:opacity-100"
+                  aria-label={allQueued ? "Queued" : `Download ${folderName(folder.path)}`}
+                  title={allQueued ? "Queued" : "Download folder"}
+                  disabled={allQueued}
+                  onclick={() => downloadFolder(folder)}
+                >
+                  <Icon name={allQueued ? "check" : "download"} size={14} />
                 </button>
               </li>
             {:else}
@@ -331,11 +371,11 @@
             {#each rows.slice(0, shown) as { node: n, depth } (n.path)}
               {@const current = node ? node.path === n.path : n.folder !== null && selected === n.folder}
               {@const inside = n.children.length > 0}
-              <li>
+              {@const leafQueued =
+                !inside && !!n.folder && !!username && n.folder.files.every((f) => karma.isQueued(username, f.path))}
+              <li class="group flex items-center rounded-lg {current ? 'bg-accent-soft' : 'hover:bg-surface-2'}">
                 <button
-                  class="flex h-8 w-full items-center gap-1.5 rounded-lg pr-2 text-left {current
-                    ? 'bg-accent-soft'
-                    : 'hover:bg-surface-2'}"
+                  class="flex h-8 min-w-0 flex-1 items-center gap-1.5 pr-1 text-left"
                   style="padding-left: {6 + Math.min(depth, 10) * 16}px"
                   aria-expanded={inside ? unfolded.has(n.path) : undefined}
                   aria-current={current}
@@ -353,6 +393,18 @@
                   <span class="min-w-0 flex-1 truncate">{n.name}</span>
                   <span class="num shrink-0 text-[11px] text-muted">{n.files.toLocaleString()}</span>
                 </button>
+                {#if n.files > 0}
+                  <button
+                    type="button"
+                    class="icon-btn mr-1 shrink-0 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 max-md:opacity-100"
+                    aria-label={leafQueued ? "Queued" : `Download ${n.name}`}
+                    title={leafQueued ? "Queued" : inside ? `Download ${n.name} and subfolders` : `Download ${n.name}`}
+                    disabled={leafQueued}
+                    onclick={() => downloadNode(n)}
+                  >
+                    <Icon name={leafQueued ? "check" : "download"} size={14} />
+                  </button>
+                {/if}
               </li>
             {:else}
               <li class="px-3 py-6 text-center text-muted">Nothing shared.</li>
@@ -362,9 +414,9 @@
         </ul>
       </section>
 
-      <section class="card flex min-h-64 flex-col overflow-hidden" aria-label="Files">
+      <section bind:this={filesPane} class="card flex min-h-64 scroll-mt-4 flex-col overflow-hidden" aria-label="Files">
         {#if node && username && whole.length > 0}
-          <div class="flex items-center gap-3 border-b border-line bg-surface-2/40 px-4 py-2.5">
+          <div class="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-line bg-surface-2/40 px-4 py-2.5">
             <Icon name="layers" size={16} class="text-muted" />
             <p class="num min-w-0 flex-1 truncate text-[13px]">
               <span class="font-medium">{node.name}</span>
@@ -392,7 +444,7 @@
         {#if selected && username}
           {@const folder = selected}
           {@const user = username}
-          <div class="flex items-start gap-3 border-b border-line p-4">
+          <div class="flex flex-wrap items-start gap-3 border-b border-line p-4">
             <div class="min-w-0 flex-1">
               <div class="flex items-center gap-2">
                 <h2 class="truncate text-[15px] font-medium">{folderName(folder.path)}</h2>
@@ -418,14 +470,14 @@
           <ul class="flex-1 overflow-y-auto p-1.5 text-[13px]">
             {#each folder.files as file (file.path)}
               {@const queued = karma.isQueued(user, file.path)}
-              <li class="flex items-center gap-3 rounded-lg px-2.5 py-0.5 hover:bg-surface-2">
+              <li class="flex items-center gap-2 rounded-lg px-2.5 py-0.5 hover:bg-surface-2 sm:gap-3">
                 <Icon name={isAudio(file.path) ? "music" : "file"} size={14} class="text-muted" />
                 <span class="min-w-0 flex-1 truncate" title={file.path}>{basename(file.path)}</span>
-                <span class="num hidden w-24 text-right text-[12px] text-muted sm:block">{quality([file])?.label ?? ""}</span>
-                <span class="num w-12 text-right text-[12px] text-muted">{duration(file.duration)}</span>
-                <span class="num w-16 text-right text-[12px] text-muted">{bytes(file.size)}</span>
+                <span class="num hidden w-24 shrink-0 text-right text-[12px] text-muted sm:block">{quality([file])?.label ?? ""}</span>
+                <span class="num hidden w-12 shrink-0 text-right text-[12px] text-muted sm:block">{duration(file.duration)}</span>
+                <span class="num shrink-0 text-right text-[12px] text-muted sm:w-16">{bytes(file.size)}</span>
                 <button
-                  class="icon-btn"
+                  class="icon-btn shrink-0"
                   aria-label={queued ? "Queued" : `Download ${basename(file.path)}`}
                   disabled={queued}
                   onclick={() => karma.download(user, [file])}

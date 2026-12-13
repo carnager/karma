@@ -12,11 +12,12 @@
 
   const PAGE = 60;
 
-  type WishTab = "all" | "new" | "found" | "waiting";
+  type WishTab = "all" | "new" | "found" | "waiting" | "paused";
   type WishSort = "newest" | "results" | "name" | "searched" | "oldest";
 
   let query = $state("");
   let lossless = $state(false);
+  let paused = $state(false);
   let adding = $state(false);
 
   // Sidebar wishlist filters & stable sort (never re-sorts on click).
@@ -46,7 +47,8 @@
     all: allWishes.length,
     new: allWishes.filter((w) => w.fresh > 0).length,
     found: allWishes.filter((w) => w.users > 0).length,
-    waiting: allWishes.filter((w) => w.users === 0).length,
+    waiting: allWishes.filter((w) => w.users === 0 && !w.paused).length,
+    paused: allWishes.filter((w) => w.paused).length,
   });
 
   const wishWords = $derived(fold(wishFilter).split(/\s+/).filter(Boolean));
@@ -61,7 +63,10 @@
           if (w.users === 0) return false;
           break;
         case "waiting":
-          if (w.users > 0) return false;
+          if (w.users > 0 || w.paused) return false;
+          break;
+        case "paused":
+          if (!w.paused) return false;
           break;
       }
       if (wishWords.length) {
@@ -211,13 +216,17 @@
     const q = query.trim();
     if (!q || adding) return;
     adding = true;
-    const id = await karma.addWish(q, lossless);
+    const id = await karma.addWish(q, lossless, paused);
     adding = false;
     if (id == null) return;
     query = "";
     wishTab = "all";
     wishFilter = "";
     location.hash = `#/wishlist/${id}`;
+  }
+
+  async function togglePaused(w: Wish) {
+    await karma.updateWish(w.id, { paused: !w.paused });
   }
 
   async function remove(w: Wish) {
@@ -240,6 +249,10 @@
   }
 
   function searched(w: Wish): string {
+    if (w.paused) {
+      if (w.searched_at == null) return "paused";
+      return `paused · searched ${ago(w.searched_at, karma.now)}`;
+    }
     if (w.searched_at == null) return "not searched yet";
     return `searched ${ago(w.searched_at, karma.now)}`;
   }
@@ -289,7 +302,8 @@
       <h1 class="text-[22px] font-semibold tracking-tight">Wishlist</h1>
       {#if allWishes.length > 0}
         <p class="num text-[13px] text-muted">
-          {plural(allWishes.length, "wish", "wishes")} · {wishCounts.found} with results{#if wishCounts.new > 0}
+          {plural(allWishes.length, "wish", "wishes")} · {wishCounts.found} with results{#if wishCounts.paused > 0}
+            · {wishCounts.paused} paused{/if}{#if wishCounts.new > 0}
             · <span class="font-medium text-accent">{wishCounts.new} new</span>
           {/if}
         </p>
@@ -318,6 +332,17 @@
         onclick={() => (lossless = !lossless)}
       >
         <Icon name="check" size={14} class={lossless ? "text-accent" : ""} />Lossless only
+      </button>
+      <button
+        type="button"
+        class="btn h-12 rounded-xl border px-4 {paused
+          ? 'border-accent/50 bg-accent-soft text-fg'
+          : 'border-line bg-surface text-muted hover:text-fg'}"
+        aria-pressed={paused}
+        title="Save as a bookmark without background searching"
+        onclick={() => (paused = !paused)}
+      >
+        <Icon name="pause" size={14} class={paused ? "text-accent" : ""} />Paused
       </button>
     </form>
   </div>
@@ -375,6 +400,7 @@
               ["new", "New", wishCounts.new],
               ["found", "Found", wishCounts.found],
               ["waiting", "Waiting", wishCounts.waiting],
+              ["paused", "Paused", wishCounts.paused],
             ] as const as [value, label, count] (value)}
               <button
                 type="button"
@@ -424,13 +450,23 @@
                   aria-current={w.id === wishId ? "page" : undefined}
                 >
                   <span class="flex items-center gap-2">
-                    <span class="truncate text-[13px] font-medium" title={w.query}>{w.query}</span>
+                    {#if w.paused}<Icon name="pause" size={12} class="text-muted" />{/if}
+                    <span class="truncate text-[13px] font-medium {w.paused ? 'text-muted' : ''}" title={w.query}>{w.query}</span>
                     {#if w.fresh}<span class="badge h-4 bg-accent px-1 text-accent-fg">{w.fresh} new</span>{/if}
                   </span>
                   <span class="num block truncate text-[12px] text-muted">
-                    {w.users ? plural(w.users, "user") : "nothing yet"}{w.lossless ? " · lossless" : ""} · {searched(w)}
+                    {w.users ? plural(w.users, "user") : "nothing yet"}{w.lossless ? " · lossless" : ""} · {w.paused ? "paused" : searched(w)}
                   </span>
                 </a>
+                <button
+                  type="button"
+                  class="icon-btn opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 max-md:opacity-100"
+                  aria-label="{w.paused ? 'Resume' : 'Pause'} {w.query}"
+                  title={w.paused ? "Resume background searching" : "Pause background searching"}
+                  onclick={() => togglePaused(w)}
+                >
+                  <Icon name={w.paused ? "play" : "pause"} size={14} />
+                </button>
                 <button
                   type="button"
                   class="icon-btn mr-1 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 max-md:opacity-100"
@@ -454,7 +490,16 @@
             </a>
             <h2 class="min-w-0 truncate text-[20px] font-semibold tracking-tight">{wish.query}</h2>
             {#if wish.lossless}<span class="badge bg-ok-soft text-ok">Lossless</span>{/if}
+            {#if wish.paused}<span class="badge bg-surface-2 text-muted">Paused</span>{/if}
             <div class="ml-auto flex items-center gap-1">
+              <button
+                type="button"
+                class="btn-outline h-7 px-2.5 text-[12px]"
+                title={wish.paused ? "Resume background searching" : "Pause background searching"}
+                onclick={() => togglePaused(wish)}
+              >
+                <Icon name={wish.paused ? "play" : "pause"} size={13} />{wish.paused ? "Resume" : "Pause"}
+              </button>
               <button
                 type="button"
                 class="btn-outline h-7 px-2.5 text-[12px]"
@@ -586,8 +631,12 @@
             </div>
           {:else if allFolders.length === 0}
             <div class="card mt-3">
-              <Empty icon="search" title="Nothing yet">
-                Karma keeps looking. You'll see a number next to Wishlist once something turns up.
+              <Empty icon={wish.paused ? "pause" : "search"} title={wish.paused ? "Paused" : "Nothing yet"}>
+                {#if wish.paused}
+                  Background searching is paused. Resume it to keep looking, or use Search now for a one-off check.
+                {:else}
+                  Karma keeps looking. You'll see a number next to Wishlist once something turns up.
+                {/if}
               </Empty>
             </div>
           {:else if found.length === 0}

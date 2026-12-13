@@ -7,11 +7,16 @@
   import { ago, bytes } from "../lib/format";
   import { karma } from "../lib/store.svelte";
   import { theme, type Theme } from "../lib/theme.svelte";
-  import type { SettingsUpdate } from "../lib/types";
+  import type { SettingsUpdate, Timers } from "../lib/types";
 
   let picking = $state<"download" | "share" | null>(null);
   let saving = $state(false);
   let error = $state<string | null>(null);
+  let showTimers = $state(false);
+  let timers = $state.raw<Timers | null>(null);
+  let timersSkew = $state(0);
+  let timersError = $state<string | null>(null);
+  let loadingTimers = $state(false);
 
   const settings = $derived(karma.settings);
   const connection = $derived(connectionView(karma.status, karma.socket));
@@ -185,6 +190,53 @@
       { share_directories: settings.share_directories.filter((d) => d !== path) },
       "Shared folder removed",
     );
+  }
+
+  async function refreshTimers() {
+    loadingTimers = true;
+    try {
+      const snapshot = await karma.loadTimers();
+      timers = snapshot;
+      timersSkew = snapshot.now - Math.floor(Date.now() / 1000);
+      timersError = null;
+    } catch (e) {
+      timersError = e instanceof Error ? e.message : String(e);
+    } finally {
+      loadingTimers = false;
+    }
+  }
+
+  $effect(() => {
+    if (!showTimers) return;
+    void refreshTimers();
+    const id = setInterval(() => void refreshTimers(), 5000);
+    return () => clearInterval(id);
+  });
+
+  function formatSpan(seconds: number): string {
+    const s = Math.max(0, Math.floor(seconds));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    const remS = s % 60;
+    if (m < 60) return remS ? `${m}m ${remS}s` : `${m}m`;
+    const h = Math.floor(m / 60);
+    const remM = m % 60;
+    if (h < 24) return remM ? `${h}h ${remM}m` : `${h}h`;
+    const d = Math.floor(h / 24);
+    const remH = h % 24;
+    return remH ? `${d}d ${remH}h` : `${d}d`;
+  }
+
+  function countdown(nextAt: number | null | undefined): string {
+    if (nextAt == null) return "idle";
+    const daemonNow = Math.floor(karma.now / 1000) + timersSkew;
+    const left = nextAt - daemonNow;
+    return left <= 0 ? "due now" : `in ${formatSpan(left)}`;
+  }
+
+  function clockTime(unixSeconds: number | null | undefined): string | undefined {
+    if (unixSeconds == null) return undefined;
+    return new Date((unixSeconds - timersSkew) * 1000).toLocaleTimeString();
   }
 </script>
 
@@ -477,6 +529,101 @@
     </div>
     <button class="btn-outline" onclick={() => karma.logout()}><Icon name="logout" size={14} />Log out</button>
   </section>
+
+  <details class="card mt-4 p-4" bind:open={showTimers}>
+    <summary class="flex cursor-pointer list-none items-center gap-2 select-none [&::-webkit-details-marker]:hidden">
+      <Icon name="chevron" size={15} class="text-muted transition-transform {showTimers ? 'rotate-90' : ''}" />
+      <div class="min-w-0 flex-1">
+        <span class="font-medium">Under the hood</span>
+        <span class="ml-2 text-[12px] text-muted">Scheduled timers &amp; wishlist rotation</span>
+      </div>
+    </summary>
+
+    {#if showTimers}
+      <div class="mt-4 space-y-4 border-t border-line pt-4">
+        <div class="flex items-center justify-between gap-2">
+          <h3 class="text-[12px] font-medium tracking-wide text-muted uppercase">Background timers</h3>
+          <button
+            type="button"
+            class="btn-ghost h-7 px-2 text-[12px]"
+            disabled={loadingTimers}
+            onclick={() => refreshTimers()}
+          >
+            <Icon name="retry" size={13} />Refresh
+          </button>
+        </div>
+
+        {#if timersError}
+          <p class="text-[13px] text-err">{timersError}</p>
+        {:else if !timers}
+          <p class="text-[13px] text-muted">Loading timers…</p>
+        {:else}
+          <ul class="divide-y divide-line rounded-md border border-line">
+            {#each timers.timers as t (t.id)}
+              <li class="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2 text-[13px]">
+                <div class="min-w-40 flex-1">
+                  <span class="font-medium">{t.name}</span>
+                  <span class="block truncate text-[12px] text-muted" title={t.detail}>{t.detail}</span>
+                </div>
+                {#if t.interval_secs != null}
+                  <span class="num font-mono text-[12px] text-muted">every {formatSpan(t.interval_secs)}</span>
+                {/if}
+                <span
+                  class="num min-w-22 text-right font-mono text-[12px] {t.next_at != null ? 'text-fg' : 'text-muted'}"
+                  title={clockTime(t.next_at)}
+                >
+                  {countdown(t.next_at)}
+                </span>
+              </li>
+            {/each}
+          </ul>
+
+          <div>
+            <div class="flex flex-wrap items-baseline justify-between gap-2">
+              <h3 class="text-[12px] font-medium tracking-wide text-muted uppercase">Wishlist rotation</h3>
+              <p class="num font-mono text-[12px] text-muted">
+                every {formatSpan(timers.wishlist_interval_secs)} ({timers.wishlist_interval_from_server ? "server" : "default"})
+                · {timers.active_wishes} active{#if timers.paused_wishes > 0} · {timers.paused_wishes} paused{/if}{#if timers.active_wishes > 1}
+                  · cycle {formatSpan(timers.active_wishes * timers.wishlist_interval_secs)}
+                {/if}
+              </p>
+            </div>
+
+            {#if timers.upcoming_wishes.length === 0}
+              <p class="mt-2 text-[13px] text-muted">
+                {timers.paused_wishes > 0 ? "All wishlist entries are paused." : "Nothing on the wishlist."}
+              </p>
+            {:else}
+              <ol class="mt-2 divide-y divide-line rounded-md border border-line text-[13px]">
+                {#each timers.upcoming_wishes as w, i (w.id)}
+                  <li class="flex items-center gap-2.5 px-3 py-1.5">
+                    <span class="num w-5 shrink-0 font-mono text-[12px] text-muted">{i + 1}.</span>
+                    <a class="min-w-0 flex-1 truncate hover:text-accent" href="#/wishlist/{w.id}" title={w.query}>
+                      {w.query}
+                    </a>
+                    <span class="num hidden shrink-0 text-[12px] text-muted sm:inline">
+                      {w.searched_at != null ? ago(w.searched_at, karma.now) : "never"}
+                    </span>
+                    <span
+                      class="num shrink-0 font-mono text-[12px] {w.next_at != null ? 'text-fg' : 'text-muted'}"
+                      title={clockTime(w.next_at)}
+                    >
+                      {countdown(w.next_at)}
+                    </span>
+                  </li>
+                {/each}
+              </ol>
+              {#if timers.active_wishes > timers.upcoming_wishes.length}
+                <p class="num mt-1.5 text-[12px] text-muted">
+                  +{timers.active_wishes - timers.upcoming_wishes.length} more active in rotation
+                </p>
+              {/if}
+            {/if}
+          </div>
+        {/if}
+      </div>
+    {/if}
+  </details>
 </div>
 
 {#if picking === "download" && settings}

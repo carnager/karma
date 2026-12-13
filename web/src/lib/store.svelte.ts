@@ -25,6 +25,7 @@ import type {
   ShareStatus,
   Shares,
   Status,
+  Timers,
   Upload,
   User,
   UserInfo,
@@ -32,6 +33,7 @@ import type {
   Wish,
   WishResult,
   WishResults,
+  WishUpdate,
 } from "./types";
 
 type SocketState = "connecting" | "open" | "closed";
@@ -756,11 +758,22 @@ class Karma {
     }
   }
 
-  async addWish(query: string, lossless: boolean): Promise<number | null> {
+  async addWish(query: string, lossless: boolean, paused = false): Promise<number | null> {
     try {
-      const wish = await request<Wish>("POST", "/wishes", { query, lossless });
+      const wish = await request<Wish>("POST", "/wishes", { query, lossless, paused });
       this.wishes.set(wish.id, wish);
       return wish.id;
+    } catch (e) {
+      this.fail(e);
+      return null;
+    }
+  }
+
+  async updateWish(id: number, update: WishUpdate): Promise<Wish | null> {
+    try {
+      const wish = await request<Wish>("PUT", `/wishes/${id}`, update);
+      this.wishes.set(wish.id, wish);
+      return wish;
     } catch (e) {
       this.fail(e);
       return null;
@@ -799,6 +812,10 @@ class Karma {
     }
     this.wishes.delete(id);
     this.wishResults.delete(id);
+  }
+
+  loadTimers(): Promise<Timers> {
+    return request<Timers>("GET", "/timers");
   }
 
   userPicture(username: string): Promise<Blob> {

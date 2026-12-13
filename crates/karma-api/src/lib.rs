@@ -517,6 +517,8 @@ pub struct Wish {
     pub query: String,
     /// Only lossless files count.
     pub lossless: bool,
+    /// Background searching is paused; kept as a bookmark.
+    pub paused: bool,
     /// Unix time in seconds.
     pub created_at: u64,
     pub searched_at: Option<u64>,
@@ -531,6 +533,15 @@ pub struct NewWish {
     pub query: String,
     #[serde(default)]
     pub lossless: bool,
+    /// Save without starting background searches.
+    #[serde(default)]
+    pub paused: bool,
+}
+
+/// A change to a wish; fields left out stay as they are.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct WishUpdate {
+    pub paused: Option<bool>,
 }
 
 /// What one user has for a wish.
@@ -548,6 +559,45 @@ pub struct WishResults {
     pub wish: Wish,
     /// Newest first.
     pub results: Vec<WishResult>,
+}
+
+/// A scheduled background timer inside the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Timer {
+    pub id: String,
+    pub name: String,
+    /// When it runs next, Unix time in seconds. `None` when idle or disabled.
+    pub next_at: Option<u64>,
+    /// Repeat interval in seconds, if fixed.
+    pub interval_secs: Option<u64>,
+    /// Short status or context (e.g. next wish, lease renewal).
+    pub detail: String,
+}
+
+/// An active wish in the upcoming background search rotation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ScheduledWish {
+    pub id: i64,
+    pub query: String,
+    /// Estimated Unix time in seconds when its next turn comes up.
+    pub next_at: Option<u64>,
+    pub searched_at: Option<u64>,
+}
+
+/// Snapshot of scheduled daemon timers and the wishlist rotation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Timers {
+    /// Daemon clock when the snapshot was taken, Unix time in seconds.
+    pub now: u64,
+    pub timers: Vec<Timer>,
+    /// Current wishlist search interval in seconds.
+    pub wishlist_interval_secs: u64,
+    /// Whether the Soulseek server set the wishlist interval (vs. the default).
+    pub wishlist_interval_from_server: bool,
+    pub active_wishes: u32,
+    pub paused_wishes: u32,
+    /// Next active wishes in rotation order.
+    pub upcoming_wishes: Vec<ScheduledWish>,
 }
 
 /// Something that happened, pushed over the WebSocket.

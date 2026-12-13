@@ -12,10 +12,10 @@ use axum::{Json, Router};
 use karma_api::{
     ApiError, Connection, Conversation, DirListing, Download, DownloadState, Event, File, Folder,
     Message as PrivateMessage, NewDownloads, NewMessage, NewSearch, NewWish, PortFailure,
-    PortMapping, PortMethod, Presence, Removed, Room, RoomDetails, RoomInfo, RoomMessage, Search,
-    SearchResult, SearchResults, Settings, SettingsUpdate, ShareStatus, Shares, Source, Status,
-    SwitchDownloads, Upload, UploadState, User, UserInfo, UserUpdate, Wish, WishResult,
-    WishResults,
+    PortMapping, PortMethod, Presence, Removed, Room, RoomDetails, RoomInfo, RoomMessage,
+    ScheduledWish, Search, SearchResult, SearchResults, Settings, SettingsUpdate, ShareStatus,
+    Shares, Source, Status, SwitchDownloads, Timer, Timers, Upload, UploadState, User, UserInfo,
+    UserUpdate, Wish, WishResult, WishResults, WishUpdate,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -86,8 +86,12 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
         )
         .route("/conversations/{username}/read", post(mark_read))
         .route("/wishes", get(list_wishes).post(add_wish))
-        .route("/wishes/{id}", get(wish_results).delete(remove_wish))
+        .route(
+            "/wishes/{id}",
+            get(wish_results).put(update_wish).delete(remove_wish),
+        )
         .route("/wishes/{id}/seen", post(wish_seen))
+        .route("/timers", get(timers))
         .route("/events", get(events))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
     let api = Router::new()
@@ -139,8 +143,10 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
         list_wishes,
         add_wish,
         wish_results,
+        update_wish,
         wish_seen,
         remove_wish,
+        timers,
         known_users,
         update_user,
         profile_picture,
@@ -194,8 +200,12 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
         NewMessage,
         Wish,
         NewWish,
+        WishUpdate,
         WishResult,
         WishResults,
+        Timer,
+        ScheduledWish,
+        Timers,
         ApiError
     )),
     modifiers(&BearerAuth),
@@ -696,6 +706,22 @@ async fn wish_results(
     state.daemon.wish_results(id).map(Json)
 }
 
+/// Pause or resume background searching for a wish.
+#[utoipa::path(
+    put,
+    path = "/api/v1/wishes/{id}",
+    params(("id" = i64, Path)),
+    request_body = WishUpdate,
+    responses((status = 200, body = Wish), (status = 404, body = ApiError))
+)]
+async fn update_wish(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(update): Json<WishUpdate>,
+) -> Result<Json<Wish>, DaemonError> {
+    state.daemon.update_wish(id, &update).map(Json)
+}
+
 /// Mark a wish's results as looked at.
 #[utoipa::path(
     post,
@@ -724,6 +750,12 @@ async fn remove_wish(
 ) -> Result<StatusCode, DaemonError> {
     state.daemon.remove_wish(id)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Scheduled background timers and upcoming wishlist rotation.
+#[utoipa::path(get, path = "/api/v1/timers", responses((status = 200, body = Timers)))]
+async fn timers(State(state): State<AppState>) -> Result<Json<Timers>, DaemonError> {
+    state.daemon.timers().map(Json)
 }
 
 /// Buddies, and others we keep something about.

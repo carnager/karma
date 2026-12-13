@@ -11,7 +11,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
-use super::{Daemon, lock};
+use super::{Daemon, lock, unix_now};
 
 /// When shared folders are scanned again by themselves.
 #[derive(Debug, Clone, Copy)]
@@ -96,6 +96,7 @@ impl Daemon {
         let mut watcher = None;
         loop {
             let roots = lock(&self.paths).shares.clone();
+            let has_roots = !roots.is_empty();
             if config.live && roots != watched {
                 drop(watcher.take());
                 watched.clone_from(&roots);
@@ -105,6 +106,11 @@ impl Daemon {
                     .await
                     .unwrap_or_default();
             }
+            let next_periodic = config
+                .every
+                .filter(|_| has_roots)
+                .map(|every| unix_now().saturating_add(every.as_secs()));
+            self.timers.set_share_rescan(next_periodic, false);
             let hourly = async {
                 match config.every {
                     Some(every) => tokio::time::sleep(every).await,
@@ -117,8 +123,12 @@ impl Daemon {
                     debug!("shared folders changed");
                 }
                 () = hourly => {}
-                () = self.folders_changed.notified() => continue,
+                () = self.folders_changed.notified() => {
+                    self.timers.set_share_rescan(None, false);
+                    continue;
+                }
             }
+            self.timers.set_share_rescan(None, false);
             if !lock(&self.paths).shares.is_empty() {
                 self.rescan.notify_one();
             }
@@ -130,11 +140,18 @@ impl Daemon {
         let limit = Instant::now() + config.longest;
         while Instant::now() < limit {
             let until = limit.min(Instant::now() + config.quiet);
+            let wait = until.saturating_duration_since(Instant::now());
+            self.timers
+                .set_share_rescan(Some(unix_now().saturating_add(wait.as_secs())), true);
             tokio::select! {
                 () = changed.notified() => {}
-                () = tokio::time::sleep_until(until) => return,
+                () = tokio::time::sleep_until(until) => {
+                    self.timers.set_share_rescan(None, false);
+                    return;
+                }
             }
         }
+        self.timers.set_share_rescan(None, false);
     }
 }
 

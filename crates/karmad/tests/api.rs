@@ -1087,8 +1087,9 @@ async fn wishes_keep_the_pace_and_take_turns() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open_in_memory().unwrap();
     for query in ["first", "second"] {
-        store.add_wish(query, false).unwrap();
+        store.add_wish(query, false, false).unwrap();
     }
+    store.add_wish("paused one", false, true).unwrap();
     let daemon = Daemon::new(config(server.addr, dir.path()), store);
     daemon.spawn();
     let mut server = server;
@@ -1108,6 +1109,121 @@ async fn wishes_keep_the_pace_and_take_turns() {
     for query in ["second", "first"] {
         assert_eq!(searched(&mut server, code::WISHLIST_SEARCH).await.1, query);
     }
+}
+
+#[tokio::test]
+async fn paused_wish_skips_background_search_until_resumed() {
+    let mut h = connected().await;
+    h.server.send_wishlist_interval(1);
+
+    let (status, wish) = authed(
+        &h.router,
+        "POST",
+        "/api/v1/wishes",
+        Some(json!({"query": "bookmark album", "paused": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(wish["paused"], true);
+    assert!(wish["searched_at"].is_null());
+
+    // Neither an immediate FileSearch nor a background WishlistSearch is sent.
+    let no_file_search = tokio::time::timeout(
+        Duration::from_millis(400),
+        h.server.expect(code::FILE_SEARCH),
+    );
+    assert!(no_file_search.await.is_err(), "paused wish searched immediately");
+    let no_wish_search = tokio::time::timeout(
+        Duration::from_millis(1200),
+        h.server.expect(code::WISHLIST_SEARCH),
+    );
+    assert!(no_wish_search.await.is_err(), "paused wish searched in background");
+
+    // Resuming picks it up in the background loop.
+    let uri = format!("/api/v1/wishes/{}", wish["id"]);
+    let (status, resumed) = authed(
+        &h.router,
+        "PUT",
+        &uri,
+        Some(json!({"paused": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(resumed["paused"], false);
+    assert_eq!(
+        searched(&mut h.server, code::WISHLIST_SEARCH).await.1,
+        "bookmark album"
+    );
+
+    // Pausing again stops further background searches.
+    let (status, paused) = authed(
+        &h.router,
+        "PUT",
+        &uri,
+        Some(json!({"paused": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(paused["paused"], true);
+    let stopped = tokio::time::timeout(
+        Duration::from_millis(1500),
+        h.server.expect(code::WISHLIST_SEARCH),
+    );
+    assert!(stopped.await.is_err(), "re-paused wish kept searching");
+
+    assert_eq!(
+        authed(
+            &h.router,
+            "PUT",
+            "/api/v1/wishes/99999",
+            Some(json!({"paused": true})),
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn timers_endpoint_reports_schedule_and_rotation() {
+    let mut h = connected().await;
+    h.server.send_wishlist_interval(600);
+    authed(
+        &h.router,
+        "POST",
+        "/api/v1/wishes",
+        Some(json!({"query": "active one"})),
+    )
+    .await;
+    let _ = searched(&mut h.server, code::FILE_SEARCH).await;
+    authed(
+        &h.router,
+        "POST",
+        "/api/v1/wishes",
+        Some(json!({"query": "paused one", "paused": true})),
+    )
+    .await;
+
+    let (status, body) = authed(&h.router, "GET", "/api/v1/timers", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["active_wishes"], 1);
+    assert_eq!(body["paused_wishes"], 1);
+    assert_eq!(body["wishlist_interval_secs"], 600);
+    assert_eq!(body["wishlist_interval_from_server"], true);
+    let upcoming = body["upcoming_wishes"].as_array().unwrap();
+    assert_eq!(upcoming.len(), 1);
+    assert_eq!(upcoming[0]["query"], "active one");
+    assert!(upcoming[0]["next_at"].as_u64().is_some());
+    let ids: Vec<_> = body["timers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"wishlist"));
+    assert!(ids.contains(&"share_rescan"));
+    assert!(ids.contains(&"port_mapping"));
+    assert!(ids.contains(&"source_switching"));
 }
 
 /// Starts a search that `results` answer, and waits for the answers.

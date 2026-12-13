@@ -9,6 +9,7 @@ pub struct StoredWish {
     pub id: i64,
     pub query: String,
     pub lossless: bool,
+    pub paused: bool,
     /// Unix time in seconds.
     pub created_at: i64,
     pub searched_at: Option<i64>,
@@ -36,11 +37,16 @@ const WISH: &str = "SELECT w.*,
 
 impl Store {
     /// Adds a wish; `None` if it's on the list already.
-    pub fn add_wish(&self, query: &str, lossless: bool) -> Result<Option<StoredWish>, StoreError> {
+    pub fn add_wish(
+        &self,
+        query: &str,
+        lossless: bool,
+        paused: bool,
+    ) -> Result<Option<StoredWish>, StoreError> {
         let added = self.conn.execute(
-            "INSERT INTO wishes (query, lossless, created_at) VALUES (?1, ?2, ?3)
+            "INSERT INTO wishes (query, lossless, paused, created_at) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT DO NOTHING",
-            params![query, lossless, now()],
+            params![query, lossless, paused, now()],
         )?;
         if added == 0 {
             return Ok(None);
@@ -62,16 +68,27 @@ impl Store {
             .optional()?)
     }
 
-    /// The wish that waits for its turn the longest.
+    /// The active wish that waits for its turn the longest.
     pub fn next_wish(&self) -> Result<Option<StoredWish>, StoreError> {
         Ok(self
             .conn
             .query_row(
-                &format!("{WISH} ORDER BY w.searched_at NULLS FIRST, w.id LIMIT 1"),
+                &format!(
+                    "{WISH} WHERE NOT w.paused ORDER BY w.searched_at NULLS FIRST, w.id LIMIT 1"
+                ),
                 [],
                 read_wish,
             )
             .optional()?)
+    }
+
+    /// Pauses or resumes background searching for a wish. Returns whether it existed.
+    pub fn set_wish_paused(&self, id: i64, paused: bool) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE wishes SET paused = ?2 WHERE id = ?1",
+            params![id, paused],
+        )?;
+        Ok(changed > 0)
     }
 
     /// When any wish was last searched for.
@@ -160,6 +177,7 @@ fn read_wish(row: &Row<'_>) -> rusqlite::Result<StoredWish> {
         id: row.get("id")?,
         query: row.get("query")?,
         lossless: row.get("lossless")?,
+        paused: row.get("paused")?,
         created_at: row.get("created_at")?,
         searched_at: row.get("searched_at")?,
         users: row.get("users")?,
@@ -185,28 +203,52 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         assert_eq!(store.next_wish().unwrap(), None);
         assert_eq!(store.last_wish_search().unwrap(), None);
-        let a = store.add_wish("some song", false).unwrap().unwrap();
-        let b = store.add_wish("other song", true).unwrap().unwrap();
-        assert_eq!(store.add_wish("Some Song", true).unwrap(), None);
-        assert!(b.lossless && a.searched_at.is_none());
+        let a = store.add_wish("some song", false, false).unwrap().unwrap();
+        let b = store.add_wish("other song", true, false).unwrap().unwrap();
+        let c = store.add_wish("bookmarked", false, true).unwrap().unwrap();
+        assert_eq!(store.add_wish("Some Song", true, false).unwrap(), None);
+        assert!(b.lossless && !b.paused && c.paused && a.searched_at.is_none());
 
         assert_eq!(store.next_wish().unwrap().unwrap().id, a.id);
         store.wish_searched(a.id).unwrap();
         assert_eq!(store.next_wish().unwrap().unwrap().id, b.id);
+        store.wish_searched(b.id).unwrap();
+        assert_eq!(
+            store.next_wish().unwrap().unwrap().id,
+            a.id,
+            "paused wish is skipped"
+        );
         assert!(store.last_wish_search().unwrap().is_some());
+
+        assert!(store.set_wish_paused(c.id, false).unwrap());
+        assert!(!store.set_wish_paused(9999, true).unwrap());
+        assert_eq!(
+            store.next_wish().unwrap().unwrap().id,
+            c.id,
+            "resumed unsearched wish comes next"
+        );
+        assert!(store.set_wish_paused(a.id, true).unwrap());
+        assert!(store.set_wish_paused(b.id, true).unwrap());
+        assert!(store.set_wish_paused(c.id, true).unwrap());
+        assert_eq!(store.next_wish().unwrap(), None);
 
         assert!(store.remove_wish(a.id).unwrap());
         assert!(!store.remove_wish(a.id).unwrap());
-        assert_eq!(store.wishes().unwrap().len(), 1);
+        assert_eq!(store.wishes().unwrap().len(), 2);
         // Numbers aren't used again: old results can't end up elsewhere.
         store.remove_wish(b.id).unwrap();
-        assert!(store.add_wish("third", false).unwrap().unwrap().id > b.id);
+        store.remove_wish(c.id).unwrap();
+        assert!(store.add_wish("third", false, false).unwrap().unwrap().id > c.id);
     }
 
     #[test]
     fn results() {
         let store = Store::open_in_memory().unwrap();
-        let id = store.add_wish("some song", false).unwrap().unwrap().id;
+        let id = store
+            .add_wish("some song", false, false)
+            .unwrap()
+            .unwrap()
+            .id;
         store.save_wish_result(id, "bob", "one", true).unwrap();
         store.save_wish_result(id, "eve", "two", true).unwrap();
         let wish = store.wish(id).unwrap().unwrap();

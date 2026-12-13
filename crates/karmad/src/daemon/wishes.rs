@@ -15,7 +15,7 @@ use tracing::{debug, warn};
 use super::{Daemon, DaemonError, lock, unix_now};
 
 /// Pace if the server doesn't set one.
-const DEFAULT_INTERVAL: Duration = Duration::from_mins(12);
+pub(super) const DEFAULT_INTERVAL: Duration = Duration::from_mins(12);
 
 /// Minimum wishlist interval we accept from the server so a hostile or buggy
 /// server cannot drive a tight wishlist search loop.
@@ -41,7 +41,7 @@ const LOSSLESS: [&str; 9] = [
 pub(super) struct Wishes {
     /// Which wish a running search is for, by its token.
     searches: Mutex<HashMap<u32, i64>>,
-    interval: Mutex<Option<Duration>>,
+    pub(super) interval: Mutex<Option<Duration>>,
     /// Something changed that may make a search due.
     poke: Notify,
 }
@@ -52,6 +52,7 @@ fn wish(w: StoredWish) -> api::Wish {
         id: w.id,
         query: w.query,
         lossless: w.lossless,
+        paused: w.paused,
         created_at: time(w.created_at),
         searched_at: w.searched_at.map(time),
         users: w.users,
@@ -84,23 +85,43 @@ impl Daemon {
         Ok(stored.into_iter().map(wish).collect())
     }
 
-    /// Adds a wish, and searches for it right away if we're connected.
+    /// Adds a wish, and searches for it right away if we're connected and it
+    /// isn't paused.
     pub fn add_wish(&self, new: &api::NewWish) -> Result<api::Wish, DaemonError> {
         let query = new.query.split_whitespace().collect::<Vec<_>>().join(" ");
         if query.is_empty() {
             return Err(DaemonError::BadRequest("the search query is empty".into()));
         }
-        let added = lock(&self.store).add_wish(&query, new.lossless)?;
+        let added = lock(&self.store).add_wish(&query, new.lossless, new.paused)?;
         let Some(added) = added else {
             return Err(DaemonError::Conflict(
                 "that's on the wishlist already".into(),
             ));
         };
-        if let Ok(client) = self.client() {
-            self.start_wish(added.id, || client.search(&query).ok())?;
+        if !new.paused {
+            if let Ok(client) = self.client() {
+                self.start_wish(added.id, || client.search(&query).ok())?;
+            }
+            self.wishes.poke.notify_one();
         }
-        self.wishes.poke.notify_one();
         self.publish_wish(added.id)
+            .and_then(|wish| wish.ok_or(DaemonError::NotFound("wish")))
+    }
+
+    /// Updates a wish (e.g. pauses or resumes background searching).
+    pub fn update_wish(&self, id: i64, update: &api::WishUpdate) -> Result<api::Wish, DaemonError> {
+        if let Some(paused) = update.paused {
+            if paused {
+                lock(&self.wishes.searches).retain(|_, wish| *wish != id);
+            }
+            if !lock(&self.store).set_wish_paused(id, paused)? {
+                return Err(DaemonError::NotFound("wish"));
+            }
+            if !paused {
+                self.wishes.poke.notify_one();
+            }
+        }
+        self.publish_wish(id)
             .and_then(|wish| wish.ok_or(DaemonError::NotFound("wish")))
     }
 
@@ -220,6 +241,9 @@ impl Daemon {
         let Some(wish) = store.wish(id)? else {
             return Ok(false);
         };
+        if wish.paused {
+            return Ok(false);
+        }
         if wish.lossless {
             result.files.retain(|f| is_lossless(&f.path));
         }

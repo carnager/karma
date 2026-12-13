@@ -154,10 +154,12 @@
       [...karma.wishes.values()].some((w) => w.query.toLowerCase() === current.query.toLowerCase()),
   );
 
-  async function wish() {
+  async function wish(paused = false) {
     if (!current) return;
-    const id = await karma.addWish(current.query, format === "lossless");
-    if (id != null) karma.notify("Added to the wishlist", false, `#/wishlist/${id}`);
+    const id = await karma.addWish(current.query, format === "lossless", paused);
+    if (id != null) {
+      karma.notify(paused ? "Saved to wishlist (paused)" : "Added to the wishlist", false, `#/wishlist/${id}`);
+    }
   }
 
   const answered = $derived(current ? current.responses > 0 : false);
@@ -231,14 +233,28 @@
         {#if filtered.length !== folders.length}· {folders.length - filtered.length} hidden by filters{/if}
         · {ago(current.started_at, karma.now)}
       </p>
-      <button
-        class="btn-ghost ml-auto h-7 self-center px-2"
-        title="Keep searching for this in the background"
-        disabled={wished}
-        onclick={wish}
-      >
-        <Icon name={wished ? "check" : "star"} size={14} />{wished ? "On the wishlist" : "Add to wishlist"}
-      </button>
+      <div class="ml-auto flex items-center gap-1 self-center">
+        {#if wished}
+          <button class="btn-ghost h-7 px-2" disabled>
+            <Icon name="check" size={14} />On the wishlist
+          </button>
+        {:else}
+          <button
+            class="btn-ghost h-7 px-2"
+            title="Keep searching for this in the background"
+            onclick={() => wish(false)}
+          >
+            <Icon name="star" size={14} />Add to wishlist
+          </button>
+          <button
+            class="btn-ghost h-7 px-2"
+            title="Save on the wishlist without background searching"
+            onclick={() => wish(true)}
+          >
+            <Icon name="pause" size={14} />Save paused
+          </button>
+        {/if}
+      </div>
     </div>
 
     <!-- Stays in reach while scrolling long result lists. -->

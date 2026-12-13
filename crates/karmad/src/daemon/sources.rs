@@ -80,6 +80,10 @@ impl Sources {
         self.enabled.store(enabled, Ordering::Relaxed);
     }
 
+    pub(super) fn waiting_count(&self) -> usize {
+        lock(&self.waiting).len()
+    }
+
     /// Nothing is known anymore about who we wait for.
     pub(super) fn reset(&self) {
         lock(&self.waiting).clear();
@@ -316,6 +320,8 @@ impl Daemon {
     pub(super) async fn watch_sources(self: Arc<Self>) {
         let patience = self.config.patience;
         loop {
+            self.timers
+                .set_source_check(Some(unix_now().saturating_add(patience.tick.as_secs())));
             tokio::time::sleep(patience.tick).await;
             for (id, why) in self.sources.overdue(&patience, Instant::now()) {
                 self.try_elsewhere(id, why);

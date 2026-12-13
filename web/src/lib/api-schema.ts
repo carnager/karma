@@ -435,6 +435,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/timers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Scheduled background timers and upcoming wishlist rotation. */
+        get: operations["timers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/uploads": {
         parameters: {
             query?: never;
@@ -585,7 +602,8 @@ export interface paths {
         };
         /** A wish and everything found for it. */
         get: operations["wish_results"];
-        put?: never;
+        /** Pause or resume background searching for a wish. */
+        put: operations["update_wish"];
         post?: never;
         /** Forget a wish and its results. */
         delete: operations["remove_wish"];
@@ -881,6 +899,8 @@ export interface components {
         };
         NewWish: {
             lossless?: boolean;
+            /** @description Save without starting background searches. */
+            paused?: boolean;
             query: string;
         };
         /** @description Where a download was wanted from at first. */
@@ -963,6 +983,19 @@ export interface components {
             id: number;
             text: string;
             username: string;
+        };
+        /** @description An active wish in the upcoming background search rotation. */
+        ScheduledWish: {
+            /** Format: int64 */
+            id: number;
+            /**
+             * Format: int64
+             * @description Estimated Unix time in seconds when its next turn comes up.
+             */
+            next_at?: number | null;
+            query: string;
+            /** Format: int64 */
+            searched_at?: number | null;
         };
         Search: {
             /** @description Files in all answers. */
@@ -1141,6 +1174,45 @@ export interface components {
             /** @description Who; if left out, whoever is the most promising. */
             username?: string | null;
         };
+        /** @description A scheduled background timer inside the daemon. */
+        Timer: {
+            /** @description Short status or context (e.g. next wish, lease renewal). */
+            detail: string;
+            id: string;
+            /**
+             * Format: int64
+             * @description Repeat interval in seconds, if fixed.
+             */
+            interval_secs?: number | null;
+            name: string;
+            /**
+             * Format: int64
+             * @description When it runs next, Unix time in seconds. `None` when idle or disabled.
+             */
+            next_at?: number | null;
+        };
+        /** @description Snapshot of scheduled daemon timers and the wishlist rotation. */
+        Timers: {
+            /** Format: int32 */
+            active_wishes: number;
+            /**
+             * Format: int64
+             * @description Daemon clock when the snapshot was taken, Unix time in seconds.
+             */
+            now: number;
+            /** Format: int32 */
+            paused_wishes: number;
+            timers: components["schemas"]["Timer"][];
+            /** @description Next active wishes in rotation order. */
+            upcoming_wishes: components["schemas"]["ScheduledWish"][];
+            /** @description Whether the Soulseek server set the wishlist interval (vs. the default). */
+            wishlist_interval_from_server: boolean;
+            /**
+             * Format: int64
+             * @description Current wishlist search interval in seconds.
+             */
+            wishlist_interval_secs: number;
+        };
         /** @description A file someone downloads from us. */
         Upload: {
             /** Format: int64 */
@@ -1233,6 +1305,8 @@ export interface components {
             id: number;
             /** @description Only lossless files count. */
             lossless: boolean;
+            /** @description Background searching is paused; kept as a bookmark. */
+            paused: boolean;
             query: string;
             /** Format: int64 */
             searched_at?: number | null;
@@ -1257,6 +1331,10 @@ export interface components {
             /** @description Newest first. */
             results: components["schemas"]["WishResult"][];
             wish: components["schemas"]["Wish"];
+        };
+        /** @description A change to a wish; fields left out stay as they are. */
+        WishUpdate: {
+            paused?: boolean | null;
         };
     };
     responses: never;
@@ -2177,6 +2255,25 @@ export interface operations {
             };
         };
     };
+    timers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Timers"];
+                };
+            };
+        };
+    };
     list_uploads: {
         parameters: {
             query?: never;
@@ -2505,6 +2602,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["WishResults"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    update_wish: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WishUpdate"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Wish"];
                 };
             };
             404: {
