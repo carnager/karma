@@ -217,6 +217,24 @@ impl Store {
         self.query("WHERE state NOT IN ('completed', 'failed', 'cancelled') ORDER BY id")
     }
 
+    /// Return unfinished transfers to the queue when going offline.
+    pub fn pause_downloads(&self) -> Result<Vec<StoredDownload>, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut paused = self.unfinished()?;
+        paused.retain(|d| d.state != DownloadState::Waiting);
+        for download in &mut paused {
+            download.state = DownloadState::Waiting;
+            self.record(&DownloadUpdate {
+                id: download.id,
+                username: download.request.username.clone(),
+                path: download.request.path.clone(),
+                state: DownloadState::Waiting,
+            })?;
+        }
+        tx.commit()?;
+        Ok(paused)
+    }
+
     /// Every download, oldest first.
     pub fn downloads(&self) -> Result<Vec<StoredDownload>, StoreError> {
         self.query("ORDER BY id")
@@ -643,6 +661,19 @@ mod tests {
             store.record(&update(&store, id, state.clone())).unwrap();
             assert_eq!(store.download(id).unwrap().unwrap().state, state);
         }
+    }
+
+    #[test]
+    fn pausing_returns_active_downloads_to_waiting() {
+        let store = Store::open_in_memory().unwrap();
+        let id = store.add_download(&request("half.flac")).unwrap();
+        let active = DownloadState::Transferring { bytes: 5, size: 10 };
+        store.record(&update(&store, id, active)).unwrap();
+        let paused = store.pause_downloads().unwrap();
+        assert_eq!(paused.len(), 1);
+        assert_eq!(paused[0].state, DownloadState::Waiting);
+        assert_eq!(store.unfinished().unwrap(), paused);
+        assert!(store.pause_downloads().unwrap().is_empty());
     }
 
     #[test]

@@ -176,7 +176,7 @@ impl Actor {
             }
             let id = self.distributed.next_link;
             self.distributed.next_link += 1;
-            let task = tokio::spawn(run_parent(
+            let task = self.session.spawn(run_parent(
                 self.session.clone(),
                 username.clone(),
                 id,

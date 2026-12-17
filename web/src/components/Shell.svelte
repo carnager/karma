@@ -130,11 +130,11 @@
             {@render dot("size-1.5!")}<span class="truncate">{connection.text}</span>
           </p>
         </div>
-        {#if connection.canReconnect}
-          <button class="btn-outline h-7 px-2" onclick={() => karma.reconnect()}>{connection.action}</button>
+        {#if connection.action}
+          <button class="btn-outline h-7 px-2" onclick={() => karma.setOnline(!connection.online)}>{connection.action}</button>
         {/if}
       </div>
-      {#if karma.settings?.sharing_active && karma.shares}
+      {#if karma.status?.connection.state === "connected" && karma.settings?.sharing_active && karma.shares}
         <p class="num px-2.5 pt-1 text-[12px] text-muted">
           {#if karma.shares.scanning}
             Scanning shares… {karma.shares.scanned_files.toLocaleString()}
@@ -154,8 +154,8 @@
       {@render dot("")}
       <span class="truncate">{connection.text === "Online" ? username : connection.text}</span>
     </span>
-    {#if connection.canReconnect}
-      <button class="btn-outline h-7 px-2" onclick={() => karma.reconnect()}>{connection.action}</button>
+    {#if connection.action}
+      <button class="btn-outline h-7 px-2" onclick={() => karma.setOnline(!connection.online)}>{connection.action}</button>
     {/if}
   </header>
 

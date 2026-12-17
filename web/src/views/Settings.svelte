@@ -291,8 +291,8 @@
   {#if karma.status}
     {@const status = karma.status}
     <section class="card mt-4 p-4">
-      <div class="flex items-center gap-3">
-        <div class="min-w-0 flex-1">
+      <div class="flex flex-wrap items-center gap-3">
+        <div class="min-w-32 flex-1">
           <h2 class="font-medium">Connection</h2>
           <p class="mt-0.5 flex items-center gap-2 text-[13px] text-muted">
             <span class="size-2 shrink-0 rounded-full {connection.dot}"></span>{connection.text}
@@ -306,8 +306,11 @@
             </p>
           {/if}
         </div>
-        {#if connection.canReconnect}
-          <button class="btn-outline" onclick={() => karma.reconnect()}>
+        {#if connection.action && status.connection.state === "disconnected" && status.connection.retry_in_secs != null}
+          <button class="btn-outline" onclick={() => karma.setOnline(false)}>Go offline</button>
+        {/if}
+        {#if connection.action}
+          <button class="btn-outline" onclick={() => karma.setOnline(!connection.online)}>
             <Icon name="plug" size={14} />{connection.action}
           </button>
         {/if}

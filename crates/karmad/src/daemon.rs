@@ -29,7 +29,7 @@ use karma_proto::server::ServerResponse;
 use karma_shares::{MetadataCache, NoCache, ShareIndex};
 use karma_store::{ShareCache, Store, StoreError};
 use thiserror::Error;
-use tokio::sync::{Notify, broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc, watch as channel};
 use tracing::{info, warn};
 
 use crate::{convert, settings};
@@ -174,7 +174,8 @@ pub struct Daemon {
     searches: Mutex<BTreeMap<u32, SearchEntry>>,
     events: broadcast::Sender<api::Event>,
     started: Instant,
-    reconnect: Notify,
+    /// Desired state. Repeating true also wakes a pending retry.
+    online: channel::Sender<bool>,
 }
 
 /// Why a session ended.
@@ -250,7 +251,7 @@ impl Daemon {
             searches: Mutex::new(BTreeMap::new()),
             events,
             started: Instant::now(),
-            reconnect: Notify::new(),
+            online: channel::Sender::new(true),
         })
     }
 
@@ -287,10 +288,14 @@ impl Daemon {
         }
     }
 
-    /// Connects now instead of waiting for the next retry, or after the
-    /// account was taken over elsewhere.
+    /// Go online, skip a retry delay or take back the account.
     pub fn connect_now(&self) {
-        self.reconnect.notify_one();
+        self.online.send_replace(true);
+    }
+
+    /// Stop the session and suppress retries until explicitly connected.
+    pub fn disconnect(&self) {
+        self.online.send_replace(false);
     }
 
     fn client(&self) -> Result<Client, DaemonError> {
@@ -854,11 +859,30 @@ impl Daemon {
 
     async fn run(self: Arc<Self>) {
         let mut delay = FIRST_RETRY_DELAY;
+        let mut online = self.online.subscribe();
         loop {
+            if !*online.borrow_and_update() {
+                self.sources.reset();
+                match lock(&self.store).pause_downloads() {
+                    Ok(paused) => {
+                        for download in paused {
+                            self.publish(api::Event::Download(convert::download(&download)));
+                        }
+                    }
+                    Err(error) => warn!(%error, "could not pause downloads"),
+                }
+                self.set_connection(api::Connection::Offline, None);
+                self.close_port().await;
+                let _ = online.wait_for(|wanted| *wanted).await;
+                delay = FIRST_RETRY_DELAY;
+            }
             self.set_connection(api::Connection::Connecting, None);
             let mut session = self.config.session.clone();
             session.listen_port = self.runtime.options().listen_port;
-            let started = Client::start(session, self.config.client).await;
+            let started = tokio::select! {
+                _ = online.wait_for(|wanted| !*wanted) => continue,
+                result = Client::start(session, self.config.client) => result,
+            };
             let retry = match started {
                 Ok((client, info, events)) => {
                     delay = FIRST_RETRY_DELAY;
@@ -880,7 +904,11 @@ impl Daemon {
                     self.apply_people(&client);
                     self.enter_rooms(&client);
                     self.restore_downloads(&client);
-                    let ended = self.pump(events).await;
+                    let ended = tokio::select! {
+                        _ = online.wait_for(|wanted| !*wanted) => Ended::Restarted,
+                        ended = self.pump(events) => ended,
+                    };
+                    client.session().disconnect();
                     *lock(&self.client) = None;
                     drop(client);
                     self.end_uploads();
@@ -917,13 +945,13 @@ impl Daemon {
                     .set_reconnect(Some(unix_now().saturating_add(delay.as_secs())));
                 tokio::select! {
                     () = tokio::time::sleep(delay) => {}
-                    () = self.reconnect.notified() => {}
+                    _ = online.changed() => {}
                 }
                 self.timers.set_reconnect(None);
                 delay = (delay * 2).min(MAX_RETRY_DELAY);
             } else {
                 self.timers.set_reconnect(None);
-                self.reconnect.notified().await;
+                let _ = online.changed().await;
                 delay = FIRST_RETRY_DELAY;
             }
         }

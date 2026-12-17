@@ -41,6 +41,7 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
     let protected = Router::new()
         .route("/status", get(status))
         .route("/connect", post(connect))
+        .route("/disconnect", post(disconnect))
         .route("/searches", get(list_searches).post(start_search))
         .route("/searches/{id}", get(search_results).delete(remove_search))
         .route(
@@ -113,6 +114,7 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
     paths(
         status,
         connect,
+        disconnect,
         list_searches,
         start_search,
         search_results,
@@ -284,7 +286,14 @@ async fn status(State(state): State<AppState>) -> Json<Status> {
     Json(state.daemon.status())
 }
 
-/// Connect now: skip the wait before the next retry, or take the account
+/// Go offline until explicitly connected or the daemon restarts.
+#[utoipa::path(post, path = "/api/v1/disconnect", responses((status = 202)))]
+async fn disconnect(State(state): State<AppState>) -> StatusCode {
+    state.daemon.disconnect();
+    StatusCode::ACCEPTED
+}
+
+/// Go online, skip the wait before the next retry, or take the account
 /// back after it was used elsewhere.
 #[utoipa::path(post, path = "/api/v1/connect", responses((status = 202)))]
 async fn connect(State(state): State<AppState>) -> StatusCode {

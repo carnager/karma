@@ -14,7 +14,7 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Connect now: skip the wait before the next retry, or take the account
+         * Go online, skip the wait before the next retry, or take the account
          *     back after it was used elsewhere.
          */
         post: operations["connect"];
@@ -94,6 +94,23 @@ export interface paths {
         get: operations["list_directories"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/disconnect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Go offline until explicitly connected or the daemon restarts. */
+        post: operations["disconnect"];
         delete?: never;
         options?: never;
         head?: never;
@@ -639,6 +656,9 @@ export interface components {
         };
         /** @description State of the connection to the Soulseek server. */
         Connection: {
+            /** @enum {string} */
+            state: "offline";
+        } | {
             /** @enum {string} */
             state: "connecting";
         } | {
@@ -1519,6 +1539,23 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiError"];
                 };
+            };
+        };
+    };
+    disconnect: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

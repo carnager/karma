@@ -8,6 +8,7 @@
 )]
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use karma_core::{Session, SessionConfig, SessionEvent};
@@ -31,6 +32,11 @@ pub struct FakeServer {
 impl FakeServer {
     pub async fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::on_listener(Arc::new(listener))
+    }
+
+    /// Accept one login on an existing listener.
+    pub fn on_listener(listener: Arc<TcpListener>) -> Self {
         let addr = listener.local_addr().unwrap();
         let (req_tx, requests) = mpsc::unbounded_channel();
         let (replies, mut reply_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -67,6 +73,15 @@ impl FakeServer {
             requests,
             replies,
         }
+    }
+
+    /// Wait until the client closes its server connection.
+    pub async fn wait_closed(&mut self) {
+        tokio::time::timeout(TIMEOUT, async {
+            while self.requests.recv().await.is_some() {}
+        })
+        .await
+        .expect("client did not disconnect");
     }
 
     /// Waits for the next request with `code`, skipping others.

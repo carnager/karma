@@ -17,6 +17,7 @@ use karma_proto::types::{ConnectionType, Secret, UserStatus};
 use thiserror::Error;
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::client::distributed::no_parent;
@@ -118,6 +119,7 @@ pub struct Session {
 }
 
 struct Inner {
+    shutdown: CancellationToken,
     commands: mpsc::UnboundedSender<Command>,
     username: String,
     listen_port: u16,
@@ -148,6 +150,18 @@ enum Pierce {
 }
 
 impl Session {
+    /// Close the server connection and stop peer work across all session handles.
+    pub fn disconnect(&self) {
+        self.inner.shutdown.cancel();
+    }
+
+    pub(crate) fn spawn(
+        &self,
+        work: impl Future<Output = ()> + Send + 'static,
+    ) -> tokio::task::JoinHandle<Option<()>> {
+        tokio::spawn(self.inner.shutdown.clone().run_until_cancelled_owned(work))
+    }
+
     /// Opens the listener, logs in and announces ourselves to the server.
     pub async fn connect(
         config: SessionConfig,
@@ -189,7 +203,9 @@ impl Session {
             .max_pending_peers
             .saturating_mul(MAX_QUEUED_ANSWER_MULTIPLIER)
             .max(MIN_QUEUED_ANSWERS);
+        let shutdown = CancellationToken::new();
         let actor = Actor {
+            shutdown: shutdown.clone(),
             server,
             commands: command_rx,
             handshakes: handshake_rx,
@@ -204,10 +220,11 @@ impl Session {
             file_answer_waiters: Arc::new(Semaphore::new(max_queued_answers)),
             allow_private_peers: config.allow_private_peers,
         };
-        tokio::spawn(actor.run());
+        tokio::spawn(shutdown.clone().run_until_cancelled_owned(actor.run()));
 
         let session = Self {
             inner: Arc::new(Inner {
+                shutdown,
                 commands: command_tx,
                 username: config.username,
                 listen_port,
@@ -420,6 +437,7 @@ pub(crate) fn is_allowed_peer_ip(ip: Ipv4Addr, allow_private: bool) -> bool {
 }
 
 struct Actor {
+    shutdown: CancellationToken,
     server: ServerConnection,
     commands: mpsc::UnboundedReceiver<Command>,
     handshakes: mpsc::Receiver<Handshake>,
@@ -547,7 +565,7 @@ impl Actor {
         let internal = self.internal_tx.clone();
         let turns = Arc::clone(turns);
         let addr = SocketAddr::from((ip, port));
-        tokio::spawn(async move {
+        tokio::spawn(self.shutdown.clone().run_until_cancelled_owned(async move {
             let _queued = queued;
             let turn = tokio::time::timeout(ANSWER_TURN_TIMEOUT, turns.acquire_owned()).await;
             let Ok(Ok(slot)) = turn else {
@@ -572,7 +590,7 @@ impl Actor {
                     let _ = internal.send(ServerRequest::CantConnectToPeer { token, username });
                 }
             }
-        });
+        }));
     }
 
     async fn on_command(&mut self, command: Command) -> Result<(), ServerError> {

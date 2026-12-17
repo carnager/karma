@@ -68,7 +68,11 @@ pub(crate) async fn run(listener: TcpListener, handshakes: mpsc::Sender<Handshak
             if let Err(error) = stream.set_nodelay(true) {
                 debug!(%addr, %error, "could not set TCP_NODELAY");
             }
-            match peer::read_init(&mut stream).await {
+            let init = tokio::select! {
+                () = handshakes.closed() => return,
+                init = peer::read_init(&mut stream) => init,
+            };
+            match init {
                 Ok(init) => {
                     debug!(%addr, ?init, "peer handshake");
                     let handshake = Handshake {

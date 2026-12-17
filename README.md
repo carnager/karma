@@ -24,6 +24,11 @@ It's written from scratch in Rust, with the UI in Svelte.
 - Speed limits, browser notifications, a profile with text and picture, and
   automatic port forwarding over UPnP or NAT-PMP.
 
+Choose **Go offline** next to your connection status to disconnect from
+Soulseek and stop automatic retries. The web UI stays available and you can
+still queue downloads. **Go online** resumes unfinished downloads. Restarting
+`karmad` also brings it back online.
+
 ## Install
 
 ### Arch, from the mooned repository

@@ -467,9 +467,9 @@ class Karma {
     this.notify(e instanceof Error ? e.message : String(e), true);
   }
 
-  async reconnect(): Promise<void> {
+  async setOnline(online: boolean): Promise<void> {
     try {
-      await request("POST", "/connect");
+      await request("POST", online ? "/connect" : "/disconnect");
     } catch (e) {
       this.fail(e);
     }

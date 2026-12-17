@@ -364,7 +364,7 @@ impl Actor {
         self.set_upload_state(id, UploadState::Starting { size })
             .await;
         let internal = self.internal_tx.clone();
-        tokio::spawn(async move {
+        self.session.spawn(async move {
             tokio::time::sleep(OFFER_TIMEOUT).await;
             let _ = internal.send(Internal::UploadOfferTimeout { id, token });
         });
@@ -400,7 +400,7 @@ impl Actor {
         let internal = self.internal_tx.clone();
         let limiters = Arc::clone(&self.limiters);
         let (username, local) = (upload.username.clone(), upload.local.clone());
-        let task = tokio::spawn(async move {
+        let task = self.session.spawn(async move {
             let started = Instant::now();
             let progress = |bytes| {
                 let _ = internal.send(Internal::UploadProgress { id, bytes });

@@ -35,6 +35,8 @@ pub struct Status {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Connection {
+    /// Manually disconnected until POST /connect or a daemon restart.
+    Offline,
     Connecting,
     Connected,
     /// The connection failed or dropped. If `retry_in_secs` is set, the daemon

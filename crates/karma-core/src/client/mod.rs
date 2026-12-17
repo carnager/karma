@@ -381,7 +381,7 @@ impl Client {
             people: People::default(),
             profile: Profile::default(),
         };
-        tokio::spawn(actor.run());
+        session.spawn(actor.run());
         let client = Self {
             inner: Arc::new(Inner {
                 session,
@@ -800,7 +800,7 @@ impl Actor {
                         return;
                     };
                     let internal = self.internal_tx.clone();
-                    tokio::spawn(async move {
+                    self.session.spawn(async move {
                         let _permit = permit;
                         let (username, mut stream) = (peer.username, peer.stream);
                         match download::read_transfer_token(&mut stream).await {
@@ -1179,7 +1179,7 @@ impl Actor {
         let delay = retry_delay(self.config.retry_delay, failures);
         debug!(id, reason, ?delay, "peer unreachable; retrying later");
         let internal = self.internal_tx.clone();
-        tokio::spawn(async move {
+        self.session.spawn(async move {
             tokio::time::sleep(delay).await;
             let _ = internal.send(Internal::Retry { id });
         });
@@ -1371,7 +1371,7 @@ impl Actor {
             }
             self.set_state(id, DownloadState::Starting { size }).await;
             let internal = self.internal_tx.clone();
-            tokio::spawn(async move {
+            self.session.spawn(async move {
                 tokio::time::sleep(FILE_CONNECTION_TIMEOUT).await;
                 let _ = internal.send(Internal::FileTimeout { id, token });
             });
@@ -1398,7 +1398,7 @@ impl Actor {
         let (part, final_path) = (download.request.part(), download.request.destination());
         let internal = self.internal_tx.clone();
         let limiters = Arc::clone(&self.limiters);
-        let task = tokio::spawn(async move {
+        let task = self.session.spawn(async move {
             let progress = |bytes| {
                 let _ = internal.send(Internal::Progress { id, bytes });
             };
@@ -1586,7 +1586,7 @@ impl Actor {
         let session = self.session.clone();
         let internal = self.internal_tx.clone();
         let username = username.to_owned();
-        tokio::spawn(async move {
+        self.session.spawn(async move {
             let result = session
                 .connect_peer(&username, ConnectionType::Peer)
                 .await
@@ -1676,7 +1676,7 @@ impl Actor {
         let link = self.next_link;
         self.next_link += 1;
         let (outgoing, rx) = mpsc::channel(MAX_PEER_OUTGOING);
-        let task = tokio::spawn(run_link(
+        let task = self.session.spawn(run_link(
             username.clone(),
             link,
             stream,

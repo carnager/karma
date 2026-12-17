@@ -85,7 +85,10 @@ struct Harness {
 }
 
 async fn connected() -> Harness {
-    let server = FakeServer::start().await;
+    connect_to(FakeServer::start().await).await
+}
+
+async fn connect_to(server: FakeServer) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let daemon = Daemon::new(
         config(server.addr, dir.path()),
@@ -328,6 +331,57 @@ async fn search_results_arrive_over_the_websocket() {
         results["results"][0]["files"][0]["path"],
         "Music\\Xtal.flac"
     );
+}
+
+#[tokio::test]
+async fn manual_disconnect_stops_retries_and_connect_restores_downloads() {
+    let listener = Arc::new(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let mut h = connect_to(FakeServer::on_listener(listener.clone())).await;
+    let port = h.daemon.status().listen_port.unwrap();
+    let (status, _) = authed(&h.router, "POST", "/api/v1/disconnect", None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    wait_for(&h.daemon, "offline").await;
+    assert_eq!(h.daemon.status().listen_port, None);
+    assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+
+    h.server.wait_closed().await;
+    let mut server = FakeServer::on_listener(listener);
+    let (status, _) = authed(
+        &h.router,
+        "POST",
+        "/api/v1/downloads",
+        Some(json!({"username": "alice", "files": ["a.flac"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = authed(&h.router, "POST", "/api/v1/connect", None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    wait_for(&h.daemon, "connected").await;
+    let payload = server.expect(code::WATCH_USER).await;
+    assert_eq!(Reader::new(&payload).string().unwrap(), "alice");
+}
+
+#[tokio::test]
+async fn disconnect_interrupts_login_and_retry_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let daemon = Daemon::new(
+        config(listener.local_addr().unwrap(), dir.path()),
+        Store::open_in_memory().unwrap(),
+    );
+    daemon.spawn();
+    let (pending, _) = tokio::time::timeout(TIMEOUT, listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    daemon.disconnect();
+    wait_for(&daemon, "offline").await;
+    drop(pending);
+    drop(listener);
+    daemon.connect_now();
+    wait_for(&daemon, "disconnected").await;
+    daemon.disconnect();
+    wait_for(&daemon, "offline").await;
 }
 
 #[tokio::test]
