@@ -2,12 +2,14 @@
 //! karmad [--config PATH] [--db PATH]                run the daemon
 //! karmad token [--url] [--config PATH] [--db PATH]  print the API token, or a
 //!                                                   link that logs the web UI in
+//! karmad vpn FILE [--name NAME] [--config PATH]     have only Karma use the VPN of
+//!                                                   a WireGuard config
 //! karmad openapi                                    print the API description
 //! ```
 //!
 //! The token lives next to the database, in `api-token`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,7 +18,10 @@ use karma_config::Config;
 use karma_core::{ClientConfig, SessionConfig};
 use karma_portmap::Mapper;
 use karma_store::Store;
-use karmad::{Daemon, DaemonConfig, Options, Patience, ShareWatch, api, open_files, token};
+use karmad::wireguard::NetworkManager;
+use karmad::{
+    Daemon, DaemonConfig, Options, Patience, ShareWatch, api, open_files, token, wireguard,
+};
 use tracing::info;
 
 #[derive(Default)]
@@ -24,6 +29,9 @@ struct Args {
     token: bool,
     url: bool,
     openapi: bool,
+    /// A `WireGuard` config, and what to call the VPN.
+    vpn: Option<PathBuf>,
+    name: Option<String>,
     config: Option<PathBuf>,
     db: Option<PathBuf>,
 }
@@ -36,6 +44,8 @@ fn parse_args() -> Result<Args, String> {
         match arg.as_str() {
             "token" => args.token = true,
             "openapi" => args.openapi = true,
+            "vpn" => args.vpn = Some(value()?.into()),
+            "--name" => args.name = Some(value()?),
             "--url" => args.url = true,
             "--config" => args.config = Some(value()?.into()),
             "--db" => args.db = Some(value()?.into()),
@@ -43,6 +53,7 @@ fn parse_args() -> Result<Args, String> {
                 println!(
                     "karmad [--config PATH] [--db PATH]                run the daemon\n\
                      karmad token [--url] [--config PATH] [--db PATH]  print the API token (or a login link)\n\
+                     karmad vpn FILE [--name NAME] [--config PATH]     have only Karma use the VPN of a WireGuard config\n\
                      karmad openapi                                    print the API description"
                 );
                 std::process::exit(0);
@@ -68,6 +79,17 @@ async fn shutdown_signal() {
     let _ = ctrl_c.await;
 }
 
+fn config_path(given: Option<PathBuf>) -> Result<PathBuf, String> {
+    given.map_or_else(|| Config::default_path().map_err(|e| e.to_string()), Ok)
+}
+
+async fn set_up_vpn(source: &Path, name: Option<&str>, config: &Path) -> Result<(), String> {
+    let manager = NetworkManager::connect().await;
+    let steps = wireguard::set_up(source, name, config, manager).await?;
+    println!("{steps}");
+    Ok(())
+}
+
 async fn run() -> Result<(), String> {
     let args = parse_args()?;
     if args.openapi {
@@ -77,6 +99,9 @@ async fn run() -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         println!("{spec}");
         return Ok(());
+    }
+    if let Some(source) = args.vpn {
+        return set_up_vpn(&source, args.name.as_deref(), &config_path(args.config)?).await;
     }
     let db = match args.db {
         Some(db) => db,
@@ -90,10 +115,7 @@ async fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    let config_path = match args.config {
-        Some(path) => path,
-        None => Config::default_path().map_err(|e| e.to_string())?,
-    };
+    let config_path = config_path(args.config)?;
     let config = Config::load(&config_path).map_err(|e| e.to_string())?;
     if args.token {
         // The fragment never reaches the server or its logs.
@@ -109,6 +131,7 @@ async fn run() -> Result<(), String> {
                 username: config.soulseek.username.clone(),
                 password: config.soulseek.password().map_err(|e| e.to_string())?,
                 listen_port: config.network.listen_port,
+                interface: config.network.interface.clone(),
                 login_timeout: Duration::from_secs(30),
                 max_pending_peers: limits.max_pending_peers,
                 allow_private_peers: false,
@@ -120,6 +143,7 @@ async fn run() -> Result<(), String> {
                 ..ClientConfig::default()
             },
             port_mapping: config.network.port_mapping,
+            network_manager: true,
             mapper: Mapper::network(),
             switch_sources: config.downloads.switch_sources,
             patience: Patience::default(),
@@ -129,6 +153,8 @@ async fn run() -> Result<(), String> {
                 download_limit: config.network.download_limit,
                 upload_limit: config.network.upload_limit,
                 listen_port: config.network.listen_port,
+                interface: config.network.interface.clone(),
+                nat_pmp_gateway: config.network.nat_pmp_gateway,
                 description: config.profile.description.clone(),
             },
             picture_path: Some(db.with_file_name("profile-picture")),

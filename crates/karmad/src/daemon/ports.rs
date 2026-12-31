@@ -6,9 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use karma_api as api;
-use karma_portmap::{MapError, Mapping, Method};
+use karma_portmap::{MapError, Mapper, Mapping, Method};
 use karma_proto::server::ServerRequest;
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use super::{Daemon, lock, unix_now};
@@ -25,8 +26,8 @@ const MAP_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) struct Ports {
     enabled: AtomicBool,
-    /// The port to have forwarded.
-    wanted: watch::Sender<Option<u16>>,
+    /// The port to have forwarded, and by whom.
+    wanted: watch::Sender<Option<(u16, Mapper)>>,
     state: Mutex<api::PortMapping>,
     /// Port peers have to connect to, if it's not the one we listen on.
     external: Mutex<Option<u16>>,
@@ -56,7 +57,7 @@ impl Ports {
         lock(&self.state).clone()
     }
 
-    fn want(&self, port: Option<u16>) {
+    fn want(&self, port: Option<(u16, Mapper)>) {
         self.wanted.send_if_modified(|wanted| {
             let changed = *wanted != port;
             *wanted = port;
@@ -75,11 +76,34 @@ fn idle(enabled: bool) -> api::PortMapping {
 }
 
 impl Daemon {
+    /// Who opens our port: the VPN if we use one, or else the router.
+    pub(super) fn mapper(&self) -> Mapper {
+        let options = self.runtime.options();
+        if options.interface.is_some() || options.nat_pmp_gateway.is_some() {
+            Mapper::vpn(options.nat_pmp_gateway, options.interface)
+        } else {
+            self.config.mapper.clone()
+        }
+    }
+
+    /// Whether to have the port opened. Not if there's nobody to ask: then the
+    /// VPN's port is fixed, or there is none.
+    fn asks_for_port(&self) -> bool {
+        let mapper = self.mapper();
+        self.ports.is_enabled() && !(mapper.vpn && mapper.gateway.is_none())
+    }
+
+    /// Takes the forwarded port back until we connect anew.
+    pub(super) fn release_port(&self) {
+        *lock(&self.ports.state) = idle(self.asks_for_port());
+        self.ports.want(None);
+    }
+
     /// We're connected and listen on `port`.
     pub(super) fn listening(&self, port: u16, own_ip: Ipv4Addr) {
         *lock(&self.ports.own_ip) = Some(own_ip);
-        if self.ports.is_enabled() {
-            self.ports.want(Some(port));
+        if self.asks_for_port() {
+            self.ports.want(Some((port, self.mapper())));
             // The login announced the port we listen on.
             self.announce_port();
         }
@@ -91,8 +115,10 @@ impl Daemon {
             return;
         }
         let port = lock(&self.connection).1;
-        *lock(&self.ports.state) = idle(enabled);
-        self.ports.want(port.filter(|_| enabled));
+        let asks = self.asks_for_port();
+        *lock(&self.ports.state) = idle(asks);
+        self.ports
+            .want(port.filter(|_| asks).map(|port| (port, self.mapper())));
         self.publish(api::Event::Status(self.status()));
     }
 
@@ -107,24 +133,34 @@ impl Daemon {
     pub(super) async fn forward_port(self: Arc<Self>) {
         let mut wanted = self.ports.wanted.subscribe();
         let mut mapping: Option<Mapping> = None;
+        let mut mapped_by: Option<Mapper> = None;
+        // When it expires unless renewed, if that's soon.
+        let mut expires: Option<Instant> = None;
         loop {
-            let port = *wanted.borrow_and_update();
-            let Some(port) = port else {
+            let port = wanted.borrow_and_update().clone();
+            let Some((port, mapper)) = port else {
                 self.timers.set_port_mapping(None);
                 if let Some(mapping) = mapping.take() {
                     self.unmap(&mapping).await;
                 }
-                self.set_port_state(idle(self.ports.is_enabled()));
+                self.set_port_state(idle(self.asks_for_port()));
                 if wanted.changed().await.is_err() {
                     return;
                 }
                 continue;
             };
             self.timers.set_port_mapping(None);
+            if mapped_by.as_ref() != Some(&mapper) {
+                if let Some(old) = mapping.take() {
+                    self.unmap(&old).await;
+                }
+                expires = None;
+                mapped_by = Some(mapper.clone());
+            }
             // Also renews a forward we have; abort promptly if port mapping is
             // turned off or the daemon is shutting down.
             let mapped = tokio::select! {
-                result = tokio::time::timeout(MAP_TIMEOUT, self.config.mapper.map(port)) => {
+                result = tokio::time::timeout(MAP_TIMEOUT, mapper.map(port)) => {
                     result.unwrap_or_else(|_| Err(MapError::Failed("timed out asking the router".into())))
                 }
                 changed = wanted.changed() => {
@@ -137,11 +173,15 @@ impl Daemon {
             let (again, kind) = match mapped {
                 Ok(new) => {
                     if let Some(old) = mapping.take()
-                        && old.external_port != new.external_port
+                        && !old.replaced_by(&new)
                     {
                         old.remove().await;
                     }
                     let again = new.renew_after();
+                    expires = (new.retry_after() < RETRY)
+                        .then_some(new.lease)
+                        .flatten()
+                        .map(|lease| Instant::now() + lease);
                     self.ports.held.send_replace(!new.existed());
                     self.mapped(port, &new);
                     mapping = Some(new);
@@ -150,8 +190,15 @@ impl Daemon {
                 Err(error) => {
                     // A forward we had stays to be taken back: the router
                     // may just not answer right now.
-                    self.not_mapped(port, &error);
-                    (RETRY, "retry")
+                    if expires.is_some_and(|at| Instant::now() < at) {
+                        debug!(port, %error, "could not renew the forwarded port yet");
+                    } else {
+                        self.not_mapped(port, &error);
+                    }
+                    (
+                        mapping.as_ref().map_or(RETRY, Mapping::retry_after),
+                        "retry",
+                    )
                 }
             };
             self.timers
@@ -241,12 +288,18 @@ impl Daemon {
         }
     }
 
-    /// Tells the server which port peers have to use.
+    /// Tells the server which port peers have to use, and listens there.
     fn announce_port(&self) {
         let Ok(client) = self.client() else {
             return;
         };
         let external = *lock(&self.ports.external);
+        // Routers hand connections over on the port we listen on; VPNs may
+        // leave them on the one they assigned.
+        let second = external.filter(|_| self.mapper().vpn);
+        if let Err(error) = client.session().also_listen(second) {
+            warn!(port = second, %error, "could not listen on the VPN's port");
+        }
         let port = external.unwrap_or(client.session().listen_port());
         let _ = client.session().send(ServerRequest::SetWaitPort {
             port: u32::from(port),

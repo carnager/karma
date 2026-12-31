@@ -39,6 +39,20 @@ pub(crate) fn local_ip(target: SocketAddr) -> io::Result<Ipv4Addr> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no IPv4 address"))
 }
 
+/// Ties a socket to an interface, whatever the routes say.
+#[cfg(target_os = "linux")]
+pub(crate) fn bind_device(socket: &tokio::net::UdpSocket, interface: &str) -> io::Result<()> {
+    socket.bind_device(Some(interface.as_bytes()))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn bind_device(_: &tokio::net::UdpSocket, _: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "choosing one only works on Linux",
+    ))
+}
+
 pub(crate) fn is_public(ip: Ipv4Addr) -> bool {
     let [a, b, ..] = ip.octets();
     // Shared between a provider's customers.

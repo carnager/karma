@@ -12,6 +12,7 @@ import type {
   Event,
   File,
   Message,
+  NetworkInterfaces,
   Removed,
   Room,
   RoomDetails,
@@ -30,6 +31,7 @@ import type {
   User,
   UserInfo,
   UserUpdate,
+  VpnSetup,
   Wish,
   WishResult,
   WishResults,
@@ -595,6 +597,24 @@ class Karma {
     } catch (e) {
       this.fail(e);
     }
+  }
+
+  networkInterfaces(): Promise<NetworkInterfaces> {
+    return request<NetworkInterfaces>("GET", "/network-interfaces");
+  }
+
+  /** Starts a VPN Karma made; throws if it doesn't come up. */
+  async startVpn(name: string): Promise<void> {
+    await request("POST", `/vpn/${encodeURIComponent(name)}/start`);
+  }
+
+  async removeVpn(name: string): Promise<void> {
+    await request("DELETE", `/vpn/${encodeURIComponent(name)}`);
+  }
+
+  /** Has Karma use the VPN of a WireGuard config; throws if it's refused. */
+  setUpVpn(config: string): Promise<VpnSetup> {
+    return request<VpnSetup>("POST", "/vpn", { config });
   }
 
   listDirectories(path?: string): Promise<DirListing> {

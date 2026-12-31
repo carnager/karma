@@ -1,6 +1,7 @@
 //! Settings that can be changed while running: transfer limits, the port,
 //! and what others see about us.
 
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -25,6 +26,10 @@ pub struct Options {
     pub download_limit: u32,
     pub upload_limit: u32,
     pub listen_port: u16,
+    /// Network interface for Soulseek, like a VPN's.
+    pub interface: Option<String>,
+    /// Gateway of a VPN that's asked for a port.
+    pub nat_pmp_gateway: Option<Ipv4Addr>,
     pub description: String,
 }
 
@@ -99,6 +104,10 @@ impl Options {
         }
     }
 
+    fn vpn(&self) -> (&Option<String>, Option<Ipv4Addr>) {
+        (&self.interface, self.nat_pmp_gateway)
+    }
+
     /// The options after `update`, if they make sense.
     pub(super) fn updated(&self, update: &api::SettingsUpdate) -> Result<Self, DaemonError> {
         let bad = |reason: &str| Err(DaemonError::BadRequest(reason.to_owned()));
@@ -127,6 +136,22 @@ impl Options {
             }
             new.listen_port = port;
         }
+        if let Some(interface) = &update.interface {
+            let interface = interface.trim();
+            if !interface.is_empty() && !karma_config::is_interface_name(interface) {
+                return bad("that's no name of a network interface");
+            }
+            new.interface = (!interface.is_empty()).then(|| interface.to_owned());
+        }
+        if let Some(gateway) = &update.nat_pmp_gateway {
+            new.nat_pmp_gateway = match gateway.trim() {
+                "" => None,
+                ip => match ip.parse() {
+                    Ok(ip) => Some(ip),
+                    Err(_) => return bad("the gateway must be an IPv4 address, like 10.2.0.1"),
+                },
+            };
+        }
         if let Some(description) = &update.description {
             let description = description.trim().replace("\r\n", "\n");
             if description.chars().count() > MAX_DESCRIPTION {
@@ -150,17 +175,25 @@ impl Daemon {
         });
     }
 
-    /// Takes new options over. Another port needs a new connection.
+    /// Takes new options over. Another port or VPN needs a new connection.
     pub(super) fn set_options(&self, new: &Options) {
         let old = std::mem::replace(&mut *lock(&self.runtime.options), new.clone());
         if old == *new {
             return;
         }
+        let rerouted = old.vpn() != new.vpn();
+        if rerouted {
+            // A port opened elsewhere is of no use anymore.
+            self.release_port();
+        }
         if let Ok(client) = self.client() {
             self.apply_options(&client);
-            if old.listen_port != new.listen_port {
-                self.restart.notify_one();
-            }
+        }
+        if rerouted || old.listen_port != new.listen_port {
+            self.reconnect();
+        }
+        if rerouted {
+            self.publish(api::Event::Status(self.status()));
         }
     }
 

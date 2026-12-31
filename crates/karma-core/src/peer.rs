@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 use tokio_util::codec::Framed;
 use tracing::{debug, warn};
 
-use crate::MessageCodec;
+use crate::{MessageCodec, net};
 
 /// How long a TCP connect to a peer may take.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -26,28 +26,38 @@ pub const INIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a peer connection may sit unused before we close it.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Opens a direct connection and introduces ourselves with `PeerInit`.
+/// Opens a direct connection, over `interface` if given, and introduces
+/// ourselves with `PeerInit`.
 pub async fn connect_direct(
     addr: SocketAddr,
     own_username: &str,
     kind: &ConnectionType,
+    interface: Option<&str>,
 ) -> io::Result<TcpStream> {
     let init = PeerInit::PeerInit {
         username: own_username.to_owned(),
         kind: kind.clone(),
         token: 0,
     };
-    connect_with(addr, &init).await
+    connect_with(addr, &init, interface).await
 }
 
 /// Answers a peer's indirect connection request by connecting to it with the
 /// token the server relayed.
-pub async fn pierce_firewall(addr: SocketAddr, token: u32) -> io::Result<TcpStream> {
-    connect_with(addr, &PeerInit::PierceFirewall { token }).await
+pub async fn pierce_firewall(
+    addr: SocketAddr,
+    token: u32,
+    interface: Option<&str>,
+) -> io::Result<TcpStream> {
+    connect_with(addr, &PeerInit::PierceFirewall { token }, interface).await
 }
 
-async fn connect_with(addr: SocketAddr, init: &PeerInit) -> io::Result<TcpStream> {
-    let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+async fn connect_with(
+    addr: SocketAddr,
+    init: &PeerInit,
+    interface: Option<&str>,
+) -> io::Result<TcpStream> {
+    let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, net::connect(addr, interface))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
     stream.set_nodelay(true)?;

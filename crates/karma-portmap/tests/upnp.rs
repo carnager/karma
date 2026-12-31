@@ -66,6 +66,7 @@ impl FakeRouter {
                 gateway: None,
                 ssdp: vec![ssdp_addr],
                 wait: Duration::from_secs(2),
+                ..Mapper::nowhere()
             },
         }
     }
@@ -315,6 +316,7 @@ async fn no_router() {
         gateway: Some(silent.local_addr().unwrap()),
         ssdp: vec![silent.local_addr().unwrap()],
         wait: Duration::from_millis(100),
+        ..Mapper::nowhere()
     };
     assert_eq!(mapper.map(1).await.unwrap_err(), MapError::NoRouter);
 }

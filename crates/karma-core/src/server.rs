@@ -13,7 +13,7 @@ use tokio::net::{TcpStream, ToSocketAddrs};
 use tokio_util::codec::Framed;
 use tracing::{debug, warn};
 
-use crate::MessageCodec;
+use crate::{MessageCodec, net};
 
 /// Details the server hands us on a successful login.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,7 +52,15 @@ pub struct ServerConnection {
 
 impl ServerConnection {
     pub async fn connect(addr: impl ToSocketAddrs) -> Result<Self, ServerError> {
-        let stream = TcpStream::connect(addr)
+        Self::connect_over(addr, None).await
+    }
+
+    /// Connects over the network interface with this name, if given.
+    pub async fn connect_over(
+        addr: impl ToSocketAddrs,
+        interface: Option<&str>,
+    ) -> Result<Self, ServerError> {
+        let stream = net::connect(addr, interface)
             .await
             .map_err(ServerError::Connect)?;
         stream.set_nodelay(true)?;
@@ -62,6 +70,10 @@ impl ServerConnection {
             .with_interval(Duration::from_secs(10))
             .with_retries(6);
         SockRef::from(&stream).set_tcp_keepalive(&keepalive)?;
+        // Keepalive doesn't notice while something is unanswered; without
+        // this, a VPN that was restarted keeps us for a quarter of an hour.
+        #[cfg(target_os = "linux")]
+        SockRef::from(&stream).set_tcp_user_timeout(Some(Duration::from_secs(120)))?;
         Ok(Self {
             framed: Framed::new(stream, MessageCodec::server()),
         })

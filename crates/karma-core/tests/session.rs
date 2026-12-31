@@ -278,3 +278,86 @@ async fn a_flood_of_connection_requests_waits_its_turn() {
     open.extend(accepted(&listener).await);
     assert_eq!(open.len(), 10);
 }
+
+#[tokio::test]
+async fn listens_on_a_second_port() {
+    let server = FakeServer::start().await;
+    let (session, mut events) = session(&server).await;
+    let second = closed_port().await;
+    session.also_listen(Some(second.port())).unwrap();
+    // Asking again changes nothing.
+    session.also_listen(Some(second.port())).unwrap();
+    for addr in [second, listen_addr(&session)] {
+        let mut bob = TcpStream::connect(addr).await.unwrap();
+        let init = PeerInit::PeerInit {
+            username: "bob".into(),
+            kind: ConnectionType::Peer,
+            token: 0,
+        };
+        bob.write_all(&init.to_frame()).await.unwrap();
+        loop {
+            let event = tokio::time::timeout(TIMEOUT, events.recv()).await.unwrap();
+            if let SessionEvent::Peer(peer) = event.unwrap() {
+                assert_eq!(peer.username, "bob");
+                break;
+            }
+        }
+    }
+
+    session.also_listen(None).unwrap();
+    tokio::time::timeout(TIMEOUT, async {
+        while TcpStream::connect(second).await.is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("still listening");
+    assert!(TcpStream::connect(listen_addr(&session)).await.is_ok());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn uses_only_the_given_interface() {
+    let server = FakeServer::start().await;
+    let config = |interface: &str| karma_core::SessionConfig {
+        server: server.addr.to_string(),
+        username: "tester".into(),
+        password: karma_proto::types::Secret::new("pw"),
+        listen_port: 0,
+        interface: Some(interface.into()),
+        login_timeout: TIMEOUT,
+        max_pending_peers: 10,
+        allow_private_peers: true,
+    };
+    let (session, _, _events) = karma_core::Session::connect(config("lo")).await.unwrap();
+    assert!(TcpStream::connect(listen_addr(&session)).await.is_ok());
+
+    // A VPN that's down is no reason to go around it.
+    let error = karma_core::Session::connect(config("karma-none"))
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("karma-none"), "{error}");
+}
+
+#[tokio::test]
+async fn gets_its_port_back_when_reconnecting() {
+    let server = FakeServer::start().await;
+    let (first, _events) = session(&server).await;
+    let port = first.listen_port();
+    let server = FakeServer::start().await;
+    let config = karma_core::SessionConfig {
+        server: server.addr.to_string(),
+        username: "tester".into(),
+        password: karma_proto::types::Secret::new("pw"),
+        listen_port: port,
+        interface: None,
+        login_timeout: TIMEOUT,
+        max_pending_peers: 10,
+        allow_private_peers: true,
+    };
+    first.disconnect();
+    let (second, _, _events) = karma_core::Session::connect(config).await.unwrap();
+    assert_eq!(second.listen_port(), port);
+}

@@ -128,6 +128,50 @@ Karma asks your router to forward its port (`listen_port`, 2234 by default).
 Settings shows whether the router agreed. If it didn't, forward the TCP port
 by hand.
 
+### Over a VPN
+
+On Linux, Karma can use Soulseek over a VPN while everything else on your
+machine goes the usual way. Any WireGuard config works: your provider's or
+your own. No app of the provider is needed.
+
+1. Get a WireGuard config. For Proton VPN, make one on its website for a
+   server that supports P2P, with "NAT-PMP (port forwarding)" turned on. This
+   needs a paid plan.
+2. In the web UI, open Settings and import the config under VPN. As it comes,
+   it would send everything on your machine through the VPN; Karma makes a
+   copy that doesn't.
+3. On a desktop, that's it: NetworkManager starts the VPN, now and whenever
+   you boot. Where it isn't there or doesn't let you, Karma shows commands
+   that do the same with `wg-quick`, which needs root. Karma connects a few
+   seconds after you ran them.
+
+`karmad vpn yourfile.conf` does the same in a terminal; restart karmad
+afterwards. The VPN is called `karma0`, unless you pass `--name`. If you have
+a VPN running already, pick its interface in the settings instead.
+
+By hand, add `Table = off` to the `[Interface]` part of the config, remove its
+`DNS` line, and tell Karma:
+
+```toml
+[network]
+interface = "karma0"           # Soulseek uses this or nothing
+nat_pmp_gateway = "10.2.0.1"   # asks Proton VPN for a port
+```
+
+If your VPN gives you a fixed port, or you forward one on your own server,
+leave the gateway empty and set the port in the settings to that one. Without a
+forwarded port Karma works too, but peers who can't be reached either can't
+connect to you.
+
+- If the VPN goes down, Karma notices within about two minutes and keeps
+  trying to connect; nothing goes around it. Only the name of the Soulseek server is looked up the usual way.
+- A firewall on your machine has to let TCP connections in on the VPN's
+  interface. Proton VPN's port changes, so allow all of them there.
+- If nothing gets through with `Table = off`, a strict reverse path filter
+  drops what comes in over the VPN. It is on if `sysctl
+  net.ipv4.conf.karma0.rp_filter` says 1; set it to 2, systemd's default.
+  On NixOS, set `networking.firewall.checkReversePath = "loose"`.
+
 ## Using the web UI
 
 It's at <http://127.0.0.1:5030>. In search results, `/` jumps to the search

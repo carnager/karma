@@ -10,6 +10,8 @@ arch=(x86_64 aarch64)
 url='https://github.com/carnager/karma'
 license=(GPL-3.0-or-later)
 depends=(gcc-libs glibc)
+optdepends=('networkmanager: start a VPN for Karma from the web UI'
+            'wireguard-tools: start a VPN for Karma without NetworkManager')
 makedepends=(cargo git nodejs npm)
 provides=(karma)
 conflicts=(karma)

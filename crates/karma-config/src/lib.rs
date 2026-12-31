@@ -3,6 +3,7 @@
 //! See `config.example.toml` in this crate for the documented format. Unknown
 //! keys are rejected so typos don't silently fall back to defaults.
 
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
@@ -189,6 +190,14 @@ pub struct NetworkConfig {
     /// lets us, or to be forwarded there by hand.
     #[serde(default = "default_listen_port")]
     pub listen_port: u16,
+    /// Network interface Soulseek is used over, like a VPN's: nothing goes
+    /// around it, even if it's down. `None` leaves it to the system.
+    #[serde(default)]
+    pub interface: Option<String>,
+    /// Gateway of a VPN that forwards ports over NAT-PMP. Asked instead of
+    /// the router.
+    #[serde(default)]
+    pub nat_pmp_gateway: Option<Ipv4Addr>,
     /// Open peer connections; beyond this, idle ones are closed.
     #[serde(default = "default_max_peer_connections")]
     pub max_peer_connections: usize,
@@ -207,6 +216,8 @@ impl Default for NetworkConfig {
     fn default() -> Self {
         Self {
             listen_port: default_listen_port(),
+            interface: None,
+            nat_pmp_gateway: None,
             max_peer_connections: default_max_peer_connections(),
             port_mapping: default_port_mapping(),
             download_limit: 0,
@@ -314,7 +325,8 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
-        self.soulseek.validate()
+        self.soulseek.validate()?;
+        self.network.validate()
     }
 }
 
@@ -322,6 +334,7 @@ impl Config {
 pub mod edit {
     use std::fs;
     use std::io::Write as _;
+    use std::net::Ipv4Addr;
     use std::path::{Path, PathBuf};
 
     use toml_edit::{Array, DocumentMut, Item, Table, value};
@@ -424,6 +437,27 @@ pub mod edit {
         })
     }
 
+    /// Sets or removes `[network] interface` and `nat_pmp_gateway`.
+    pub fn set_vpn(
+        config: &Path,
+        interface: Option<&str>,
+        gateway: Option<Ipv4Addr>,
+    ) -> Result<(), ConfigError> {
+        update(config, |doc| {
+            let network = table(doc, "network");
+            let gateway = gateway.map(|ip| ip.to_string());
+            for (key, new) in [
+                ("interface", interface),
+                ("nat_pmp_gateway", gateway.as_deref()),
+            ] {
+                match new {
+                    Some(new) => network[key] = value(new),
+                    None => _ = network.remove(key),
+                }
+            }
+        })
+    }
+
     fn table<'a>(doc: &'a mut DocumentMut, name: &str) -> &'a mut Table {
         let item = doc.entry(name).or_insert_with(|| Item::Table(Table::new()));
         if !item.is_table() {
@@ -516,6 +550,34 @@ impl FromStr for Config {
         })?;
         config.validate()?;
         Ok(config)
+    }
+}
+
+/// Whether Linux takes this as the name of a network interface.
+#[must_use]
+pub fn is_interface_name(name: &str) -> bool {
+    (1..=15).contains(&name.len())
+        && !name.contains(|c: char| c == '/' || c == ':' || c.is_whitespace() || c == '\0')
+}
+
+impl NetworkConfig {
+    /// Whether peers come in over a VPN, not through the router.
+    #[must_use]
+    pub fn uses_vpn(&self) -> bool {
+        self.interface.is_some() || self.nat_pmp_gateway.is_some()
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        let Some(name) = &self.interface else {
+            return Ok(());
+        };
+        if is_interface_name(name) {
+            Ok(())
+        } else {
+            Err(ConfigError::Invalid(format!(
+                "network.interface: {name:?} is no name of a network interface"
+            )))
+        }
     }
 }
 
@@ -771,5 +833,25 @@ mod tests {
     fn missing_file() {
         let err = Config::load(Path::new("/nonexistent/karma/config.toml")).unwrap_err();
         assert!(matches!(err, ConfigError::NotFound(_)));
+    }
+
+    #[test]
+    fn vpn() {
+        let with = |network: &str| {
+            parse(&format!(
+                "[soulseek]\nusername = \"me\"\npassword = \"x\"\n[network]\n{network}\n"
+            ))
+        };
+        assert!(!with("").unwrap().network.uses_vpn());
+        let network = with("interface = \"proton0\"\nnat_pmp_gateway = \"10.2.0.1\"")
+            .unwrap()
+            .network;
+        assert!(network.uses_vpn());
+        assert_eq!(network.interface.as_deref(), Some("proton0"));
+        assert_eq!(network.nat_pmp_gateway, Some(Ipv4Addr::new(10, 2, 0, 1)));
+        assert!(with("nat_pmp_gateway = \"proton\"").is_err());
+        for name in ["", "a b", "a/b", "sixteen-letters-"] {
+            assert!(with(&format!("interface = {name:?}")).is_err(), "{name:?}");
+        }
     }
 }

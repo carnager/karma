@@ -26,7 +26,12 @@ pub struct Status {
     /// Whether searches reach us, so others can find our shares. It can take
     /// a few minutes after connecting.
     pub findable: bool,
-    /// Whether the router lets peers through to us.
+    /// Network interface Soulseek is used over, like a VPN's, if one is set.
+    pub interface: Option<String>,
+    /// Whether peers come in over a VPN: it's the one to open the port then,
+    /// not the router.
+    pub vpn: bool,
+    /// Whether the router, or the VPN, lets peers through to us.
     pub port_mapping: PortMapping,
     pub uptime_secs: u64,
 }
@@ -364,6 +369,11 @@ pub struct Settings {
     pub upload_limit: u32,
     /// Port peers connect to. Changing it connects anew.
     pub listen_port: u16,
+    /// Network interface Soulseek is used over, like a VPN's: this one or
+    /// none. Changing it connects anew.
+    pub interface: Option<String>,
+    /// Gateway of a VPN that's asked for a port over NAT-PMP.
+    pub nat_pmp_gateway: Option<String>,
     /// What others read about us.
     pub description: String,
     /// Whether we have a picture (`/profile/picture`).
@@ -383,6 +393,10 @@ pub struct SettingsUpdate {
     pub download_limit: Option<u32>,
     pub upload_limit: Option<u32>,
     pub listen_port: Option<u16>,
+    /// Empty for none.
+    pub interface: Option<String>,
+    /// Empty for none.
+    pub nat_pmp_gateway: Option<String>,
     pub description: Option<String>,
 }
 
@@ -469,6 +483,34 @@ pub struct ShareStatus {
     pub size: u64,
     /// When the last scan finished, Unix time in seconds.
     pub scanned_at: Option<u64>,
+}
+
+/// A VPN for Karma to use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct NewVpn {
+    /// The provider's `WireGuard` config, the text of the file.
+    pub config: String,
+    /// What to call its network interface; up to 15 letters and digits.
+    pub name: Option<String>,
+}
+
+/// A VPN Karma is set up for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct VpnSetup {
+    pub interface: String,
+    /// What to know about it, for people.
+    pub notes: Vec<String>,
+    /// Shell commands to run on the daemon's machine, as starting it needs
+    /// root. None if it's up already.
+    pub commands: Vec<String>,
+}
+
+/// The daemon's machine's network interfaces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct NetworkInterfaces {
+    pub interfaces: Vec<String>,
+    /// Those of the VPNs Karma made, up or not. It can start and remove them.
+    pub vpns: Vec<String>,
 }
 
 /// The subfolders of a folder on the daemon's machine, for picking

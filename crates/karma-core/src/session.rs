@@ -7,8 +7,8 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use karma_proto::peer_init::PeerInit;
@@ -22,7 +22,7 @@ use tracing::debug;
 
 use crate::client::distributed::no_parent;
 use crate::listener::{self, Handshake};
-use crate::{LoginInfo, ServerConnection, ServerError, peer};
+use crate::{LoginInfo, ServerConnection, ServerError, net, peer};
 
 /// How long [`Session::connect_peer`] tries before giving up. Matches the
 /// indirect connection timeout other clients use.
@@ -50,6 +50,9 @@ pub struct SessionConfig {
     pub password: Secret,
     /// Port to accept peer connections on; falls back to a free one if taken.
     pub listen_port: u16,
+    /// Network interface for all connections, like a VPN's; `None` leaves it
+    /// to the system.
+    pub interface: Option<String>,
     pub login_timeout: Duration,
     /// Connections we open at once because peers asked for it. A search
     /// brings thousands of such requests, and many lead nowhere.
@@ -123,8 +126,24 @@ struct Inner {
     commands: mpsc::UnboundedSender<Command>,
     username: String,
     listen_port: u16,
+    interface: Option<Arc<str>>,
+    handshakes: mpsc::Sender<Handshake>,
+    handshake_permits: Arc<Semaphore>,
+    /// See [`Session::also_listen`].
+    second_listener: Mutex<Option<SecondListener>>,
     next_token: AtomicU32,
     allow_private_peers: bool,
+}
+
+struct SecondListener {
+    port: u16,
+    accepting: tokio::task::AbortHandle,
+}
+
+impl Drop for SecondListener {
+    fn drop(&mut self) {
+        self.accepting.abort();
+    }
 }
 
 enum Command {
@@ -166,12 +185,14 @@ impl Session {
     pub async fn connect(
         config: SessionConfig,
     ) -> Result<(Self, LoginInfo, mpsc::Receiver<SessionEvent>), SessionError> {
-        let listener = listener::bind(config.listen_port)
+        let interface: Option<Arc<str>> = config.interface.map(Into::into);
+        let listener = listener::bind(config.listen_port, interface.as_deref())
             .await
             .map_err(SessionError::Listen)?;
         let listen_port = listener.local_addr().map_err(SessionError::Listen)?.port();
 
-        let mut server = ServerConnection::connect(&config.server).await?;
+        let mut server =
+            ServerConnection::connect_over(&config.server, interface.as_deref()).await?;
         let info = server
             .login(&config.username, config.password, config.login_timeout)
             .await?;
@@ -194,7 +215,12 @@ impl Session {
         }
 
         let (handshake_tx, handshake_rx) = mpsc::channel(64);
-        tokio::spawn(listener::run(listener, handshake_tx));
+        let handshake_permits = Arc::new(Semaphore::new(listener::MAX_HANDSHAKES));
+        tokio::spawn(listener::run(
+            listener,
+            handshake_tx.clone(),
+            Arc::clone(&handshake_permits),
+        ));
 
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::channel(1024);
@@ -219,6 +245,7 @@ impl Session {
             answer_waiters: Arc::new(Semaphore::new(max_queued_answers)),
             file_answer_waiters: Arc::new(Semaphore::new(max_queued_answers)),
             allow_private_peers: config.allow_private_peers,
+            interface: interface.clone(),
         };
         tokio::spawn(shutdown.clone().run_until_cancelled_owned(actor.run()));
 
@@ -228,6 +255,10 @@ impl Session {
                 commands: command_tx,
                 username: config.username,
                 listen_port,
+                interface,
+                handshakes: handshake_tx,
+                handshake_permits,
+                second_listener: Mutex::new(None),
                 next_token: AtomicU32::new(initial_token()),
                 allow_private_peers: config.allow_private_peers,
             }),
@@ -244,6 +275,33 @@ impl Session {
     #[must_use]
     pub fn listen_port(&self) -> u16 {
         self.inner.listen_port
+    }
+
+    /// Accepts peers on `port` too, or no longer on another one than
+    /// [`Session::listen_port`]. For VPNs that hand over connections on the
+    /// port they assigned to us, not on the one we listen on.
+    pub fn also_listen(&self, port: Option<u16>) -> io::Result<()> {
+        let port = port.filter(|port| *port != self.inner.listen_port);
+        let mut second = self
+            .inner
+            .second_listener
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if second.as_ref().map(|second| second.port) == port {
+            return Ok(());
+        }
+        *second = None;
+        if let Some(port) = port {
+            let listener = net::listen(port, self.inner.interface.as_deref())?;
+            let accepting = tokio::spawn(listener::run(
+                listener,
+                self.inner.handshakes.clone(),
+                Arc::clone(&self.inner.handshake_permits),
+            ))
+            .abort_handle();
+            *second = Some(SecondListener { port, accepting });
+        }
+        Ok(())
     }
 
     /// A fresh token for searches, transfers and connection requests.
@@ -332,9 +390,14 @@ impl Session {
                 );
                 return Err(Direct::Failed(error));
             }
-            peer::connect_direct(addr, self.username(), &kind)
-                .await
-                .map_err(Direct::Failed)
+            peer::connect_direct(
+                addr,
+                self.username(),
+                &kind,
+                self.inner.interface.as_deref(),
+            )
+            .await
+            .map_err(Direct::Failed)
         };
         tokio::time::timeout(PEER_CONNECT_TIMEOUT, race(username, direct, pierce_rx))
             .await
@@ -455,6 +518,7 @@ struct Actor {
     answer_waiters: Arc<Semaphore>,
     file_answer_waiters: Arc<Semaphore>,
     allow_private_peers: bool,
+    interface: Option<Arc<str>>,
 }
 
 impl Actor {
@@ -563,6 +627,7 @@ impl Actor {
         };
         let events = self.events.clone();
         let internal = self.internal_tx.clone();
+        let interface = self.interface.clone();
         let turns = Arc::clone(turns);
         let addr = SocketAddr::from((ip, port));
         tokio::spawn(self.shutdown.clone().run_until_cancelled_owned(async move {
@@ -573,7 +638,7 @@ impl Actor {
                 let _ = internal.send(ServerRequest::CantConnectToPeer { token, username });
                 return;
             };
-            match peer::pierce_firewall(addr, token).await {
+            match peer::pierce_firewall(addr, token, interface.as_deref()).await {
                 Ok(stream) => {
                     let peer = IncomingPeer {
                         username,

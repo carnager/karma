@@ -3,6 +3,7 @@
 pub mod client;
 mod codec;
 mod listener;
+mod net;
 pub mod peer;
 pub mod server;
 pub mod session;

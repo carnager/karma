@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tokio::net::UdpSocket;
 
-use crate::MapError;
+use crate::{MapError, network};
 
 pub(crate) const PORT: u16 = 5351;
 
@@ -26,10 +26,18 @@ pub(crate) struct Mapped {
     pub lease: Duration,
 }
 
-/// Forwards `external` (or another port, if it's taken) to our `port`. No
-/// lease takes the forward back.
+/// A router or VPN to ask.
+#[derive(Debug, Clone)]
+pub(crate) struct Gateway {
+    pub addr: SocketAddr,
+    /// Network interface it's asked over; `None` leaves it to the system.
+    pub interface: Option<String>,
+}
+
+/// Forwards `external` (or another port, if it's taken; 0 for any) to our
+/// `port`. No lease takes the forward back.
 pub(crate) async fn map(
-    gateway: SocketAddr,
+    gateway: &Gateway,
     port: u16,
     external: u16,
     lease: Duration,
@@ -52,19 +60,23 @@ pub(crate) async fn map(
     })
 }
 
-pub(crate) async fn external_ip(gateway: SocketAddr) -> Result<Ipv4Addr, MapError> {
+pub(crate) async fn external_ip(gateway: &Gateway) -> Result<Ipv4Addr, MapError> {
     let answer = ask(gateway, &[0, EXTERNAL_IP], 12).await?;
     Ok(Ipv4Addr::new(answer[8], answer[9], answer[10], answer[11]))
 }
 
 /// Sends a request until it's answered, and checks the answer for success.
-async fn ask(gateway: SocketAddr, request: &[u8], len: usize) -> Result<Vec<u8>, MapError> {
+async fn ask(gateway: &Gateway, request: &[u8], len: usize) -> Result<Vec<u8>, MapError> {
     let failed = |e: std::io::Error| MapError::Failed(e.to_string());
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
         .await
         .map_err(failed)?;
+    if let Some(interface) = &gateway.interface {
+        network::bind_device(&socket, interface)
+            .map_err(|e| MapError::Failed(format!("network interface {interface}: {e}")))?;
+    }
     // Only the gateway may answer.
-    socket.connect(gateway).await.map_err(failed)?;
+    socket.connect(gateway.addr).await.map_err(failed)?;
     for patience in PATIENCE {
         socket.send(request).await.map_err(|_| MapError::NoRouter)?;
         let deadline = tokio::time::Instant::now() + patience;
@@ -104,7 +116,7 @@ mod tests {
     use super::*;
 
     /// A gateway that answers every request with `answer` of it.
-    async fn gateway(answer: impl Fn(&[u8]) -> Vec<u8> + Send + 'static) -> SocketAddr {
+    async fn gateway(answer: impl Fn(&[u8]) -> Vec<u8> + Send + 'static) -> Gateway {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
         tokio::spawn(async move {
@@ -114,18 +126,21 @@ mod tests {
                 socket.send_to(&answer(&buf[..len]), from).await.unwrap();
             }
         });
-        addr
+        Gateway {
+            addr,
+            interface: None,
+        }
     }
 
     #[tokio::test]
     async fn maps_to_the_port_the_gateway_picks() {
-        let addr = gateway(|request| {
+        let gateway = gateway(|request| {
             assert_eq!(request[..2], [0, 2]);
             assert_eq!(request[4..8], [8, 187, 8, 187]); // 2235 twice
             vec![0, 130, 0, 0, 0, 0, 0, 1, 8, 187, 8, 188, 0, 0, 2, 88]
         })
         .await;
-        let mapped = map(addr, 2235, 2235, Duration::from_secs(3600))
+        let mapped = map(&gateway, 2235, 2235, Duration::from_secs(3600))
             .await
             .unwrap();
         assert_eq!(mapped.external_port, 2236);
@@ -134,23 +149,23 @@ mod tests {
 
     #[tokio::test]
     async fn external_address() {
-        let addr = gateway(|_| vec![0, 128, 0, 0, 0, 0, 0, 1, 91, 89, 1, 2]).await;
-        assert_eq!(external_ip(addr).await, Ok(Ipv4Addr::new(91, 89, 1, 2)));
+        let gateway = gateway(|_| vec![0, 128, 0, 0, 0, 0, 0, 1, 91, 89, 1, 2]).await;
+        assert_eq!(external_ip(&gateway).await, Ok(Ipv4Addr::new(91, 89, 1, 2)));
     }
 
     #[tokio::test]
     async fn refusals_and_nonsense() {
         let refuses = gateway(|_| vec![0, 130, 0, 2]).await;
         assert_eq!(
-            map(refuses, 1, 1, Duration::ZERO).await.err(),
+            map(&refuses, 1, 1, Duration::ZERO).await.err(),
             Some(MapError::Refused)
         );
         // What a FRITZ!Box sends: it only speaks PCP.
         let pcp = gateway(|_| vec![2, 128]).await;
-        assert_eq!(external_ip(pcp).await, Err(MapError::NoRouter));
+        assert_eq!(external_ip(&pcp).await, Err(MapError::NoRouter));
         let short = gateway(|_| vec![0, 130, 0, 0, 1]).await;
-        assert!(map(short, 1, 1, Duration::ZERO).await.is_err());
+        assert!(map(&short, 1, 1, Duration::ZERO).await.is_err());
         let empty = gateway(|_| Vec::new()).await;
-        assert_eq!(external_ip(empty).await, Err(MapError::NoRouter));
+        assert_eq!(external_ip(&empty).await, Err(MapError::NoRouter));
     }
 }

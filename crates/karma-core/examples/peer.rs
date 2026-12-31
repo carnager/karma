@@ -97,6 +97,7 @@ async fn run() -> Result<(), String> {
         username: config.soulseek.username.clone(),
         password: config.soulseek.password().map_err(|e| e.to_string())?,
         listen_port: config.network.listen_port,
+        interface: config.network.interface.clone(),
         login_timeout: Duration::from_secs(15),
         max_pending_peers: karma_core::session::DEFAULT_MAX_PENDING_PEERS,
         allow_private_peers: false,
@@ -112,12 +113,13 @@ async fn run() -> Result<(), String> {
     );
 
     println!("connecting to {}…", args.user);
+    let (kind, interface) = (ConnectionType::Peer, config.network.interface.as_deref());
     let stream = match args.addr {
-        Some(addr) => peer::connect_direct(addr, session.username(), &ConnectionType::Peer)
+        Some(addr) => peer::connect_direct(addr, session.username(), &kind, interface)
             .await
             .map_err(|e| format!("{addr}: {e}"))?,
         None => session
-            .connect_peer(&args.user, ConnectionType::Peer)
+            .connect_peer(&args.user, kind)
             .await
             .map_err(|e| e.to_string())?,
     };

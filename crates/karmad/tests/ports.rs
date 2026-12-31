@@ -12,12 +12,16 @@ use karma_store::Store;
 use karma_testkit::{FakeServer, TIMEOUT};
 use karmad::{Daemon, DaemonConfig};
 use serde_json::json;
-use tokio::net::UdpSocket;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 
 /// A NAT-PMP gateway that forwards port 4000. Reports the lease of every
 /// request.
 async fn gateway() -> (SocketAddr, mpsc::UnboundedReceiver<u32>) {
+    gateway_for(4000).await
+}
+
+async fn gateway_for(external: u16) -> (SocketAddr, mpsc::UnboundedReceiver<u32>) {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
     let (tx, rx) = mpsc::unbounded_channel();
@@ -30,7 +34,8 @@ async fn gateway() -> (SocketAddr, mpsc::UnboundedReceiver<u32>) {
             } else {
                 let lease = u32::from_be_bytes(buf[8..12].try_into().unwrap());
                 tx.send(lease).unwrap();
-                let mut answer = vec![0, 130, 0, 0, 0, 0, 0, 1, buf[4], buf[5], 15, 160];
+                let mut answer = vec![0, 130, 0, 0, 0, 0, 0, 1, buf[4], buf[5]];
+                answer.extend_from_slice(&external.to_be_bytes());
                 answer.extend_from_slice(&lease.to_be_bytes());
                 answer
             };
@@ -47,12 +52,14 @@ fn config(server: SocketAddr, gateway: Option<SocketAddr>) -> DaemonConfig {
             username: "tester".into(),
             password: Secret::new("pw"),
             listen_port: 0,
+            interface: None,
             login_timeout: TIMEOUT,
             max_pending_peers: karma_core::session::DEFAULT_MAX_PENDING_PEERS,
             allow_private_peers: true,
         },
         client: ClientConfig::default(),
         port_mapping: true,
+        network_manager: false,
         mapper: Mapper {
             gateway,
             ..Mapper::nowhere()
@@ -65,6 +72,8 @@ fn config(server: SocketAddr, gateway: Option<SocketAddr>) -> DaemonConfig {
             download_limit: 0,
             upload_limit: 0,
             listen_port: 0,
+            interface: None,
+            nat_pmp_gateway: None,
             description: String::new(),
         },
         picture_path: None,
@@ -161,4 +170,103 @@ async fn tells_why_it_is_closed() {
     // Nothing to take back, nothing to wait for.
     let quick = tokio::time::timeout(Duration::from_millis(500), daemon.close_port()).await;
     assert!(quick.is_ok());
+}
+
+#[tokio::test]
+async fn listens_on_the_port_a_vpn_assigns() {
+    let server = FakeServer::start().await;
+    let assigned = karma_testkit::closed_port().await;
+    let (gateway, mut leases) = gateway_for(assigned.port()).await;
+    let mut config = config(server.addr, Some(gateway));
+    config.mapper.vpn = true;
+    let daemon = Daemon::new(config, Store::open_in_memory().unwrap());
+    daemon.spawn();
+    let state = wait_for(&daemon, "open").await;
+    assert_eq!(state["port"], assigned.port());
+    assert_eq!(leases.recv().await, Some(60));
+    let status = daemon.status();
+    assert!(status.vpn);
+    let own = SocketAddr::from(([127, 0, 0, 1], status.listen_port.unwrap()));
+    for addr in [assigned, own] {
+        assert!(TcpStream::connect(addr).await.is_ok(), "{addr}");
+    }
+
+    daemon.update_settings(&port_mapping(false)).unwrap();
+    wait_for(&daemon, "disabled").await;
+    tokio::time::timeout(TIMEOUT, async {
+        while TcpStream::connect(assigned).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("still listening on the VPN's port");
+}
+
+fn vpn(interface: &str, gateway: &str) -> karma_api::SettingsUpdate {
+    karma_api::SettingsUpdate {
+        interface: Some(interface.into()),
+        nat_pmp_gateway: Some(gateway.into()),
+        ..karma_api::SettingsUpdate::default()
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn switches_to_a_vpn_and_back() {
+    use std::sync::Arc;
+
+    let listener = Arc::new(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let mut server = FakeServer::on_listener(Arc::clone(&listener));
+    let (gateway, mut leases) = gateway().await;
+    let daemon = Daemon::new(
+        config(server.addr, Some(gateway)),
+        Store::open_in_memory().unwrap(),
+    );
+    daemon.spawn();
+    wait_for(&daemon, "open").await;
+    assert_eq!(leases.recv().await, Some(3600));
+
+    for (interface, gateway) in [("a b", ""), ("", "proton")] {
+        assert!(daemon.update_settings(&vpn(interface, gateway)).is_err());
+    }
+
+    // One that isn't up: we leave, and the router's port is given back.
+    let settings = daemon.update_settings(&vpn("karma-none", "")).unwrap();
+    assert_eq!(settings.interface.as_deref(), Some("karma-none"));
+    server.wait_closed().await;
+    assert_eq!(leases.recv().await, Some(0));
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            if let karma_api::Connection::Disconnected { reason, .. } = daemon.status().connection {
+                assert!(reason.contains("karma-none"), "{reason}");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(daemon.status().vpn);
+
+    // One that is, without waiting for the next try. There's nobody to ask
+    // for a port.
+    let server = FakeServer::on_listener(Arc::clone(&listener));
+    daemon.update_settings(&vpn("lo", "")).unwrap();
+    let connected = tokio::time::timeout(Duration::from_secs(3), async {
+        while daemon.status().connection != karma_api::Connection::Connected {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    connected.await.unwrap();
+    wait_for(&daemon, "disabled").await;
+    assert!(daemon.settings().port_mapping);
+    assert!(leases.try_recv().is_err());
+    drop(server);
+
+    // And none at all: the router is asked again.
+    let _server = FakeServer::on_listener(listener);
+    daemon.update_settings(&vpn("", "")).unwrap();
+    wait_for(&daemon, "open").await;
+    assert_eq!(leases.recv().await, Some(3600));
+    assert!(!daemon.status().vpn);
 }

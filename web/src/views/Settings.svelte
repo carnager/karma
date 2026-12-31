@@ -2,12 +2,13 @@
   import Avatar from "../components/Avatar.svelte";
   import FolderPicker from "../components/FolderPicker.svelte";
   import Icon, { type IconName } from "../components/Icon.svelte";
+  import VpnSettings from "../components/VpnSettings.svelte";
   import { connectionView } from "../lib/connection";
   import { desktop } from "../lib/desktop.svelte";
   import { ago, bytes } from "../lib/format";
   import { karma } from "../lib/store.svelte";
   import { theme, type Theme } from "../lib/theme.svelte";
-  import type { SettingsUpdate, Timers } from "../lib/types";
+  import type { SettingsUpdate, Status, Timers } from "../lib/types";
 
   let picking = $state<"download" | "share" | null>(null);
   let saving = $state(false);
@@ -21,11 +22,49 @@
   const settings = $derived(karma.settings);
   const connection = $derived(connectionView(karma.status, karma.socket));
 
+  /** The same with a VPN in place of the router. */
+  function vpnPortText(mapping: Status["port_mapping"], port: number) {
+    switch (mapping.state) {
+      case "pending":
+        return { dot: "bg-warn animate-pulse", title: "Asking the VPN for a port…", hint: null };
+      case "disabled":
+        return {
+          dot: "bg-muted",
+          title: `Karma listens on port ${port} of the VPN`,
+          hint: `If your VPN gives you a fixed port, set it below as the port. Without one, others behind a router can't reach you.`,
+        };
+      case "open":
+        return mapping.reachable
+          ? {
+              dot: "bg-ok",
+              title: `The VPN forwards port ${mapping.port}`,
+              hint: "Karma keeps it open, and gives it back when it quits.",
+            }
+          : {
+              dot: "bg-warn",
+              title: `The VPN forwards port ${mapping.port}, but maybe at another address`,
+              hint: "Karma couldn't confirm that it's the address the Soulseek server sees. Others behind a router may not reach you.",
+            };
+      case "closed":
+        return {
+          dot: "bg-err",
+          title:
+            mapping.reason === "refused"
+              ? "The VPN doesn't let you open ports"
+              : mapping.reason === "no_router"
+                ? "The VPN didn't answer when asked for a port"
+                : `The VPN didn't open a port: ${mapping.detail}`,
+          hint: "Check that your plan, the server and the WireGuard config allow port forwarding (NAT-PMP), and the gateway below.",
+        };
+    }
+  }
+
   /** How peers get through the router, in words. */
   const portText = $derived.by(() => {
     const mapping = karma.status?.port_mapping;
     const port = karma.status?.listen_port;
     if (!mapping || !port) return null;
+    if (karma.status?.vpn) return vpnPortText(mapping, port);
     switch (mapping.state) {
       case "pending":
         return { dot: "bg-warn animate-pulse", title: "Asking the router to open the port…", hint: null };
@@ -322,7 +361,7 @@
             <p>{portText.title}</p>
             {#if portText.hint}<p class="mt-0.5 text-[12px] text-muted">{portText.hint}</p>{/if}
           </div>
-          {#if settings}
+          {#if settings && !(status.vpn && !settings.nat_pmp_gateway)}
             <label class="ml-5 flex shrink-0 cursor-pointer sm:ml-0 items-center gap-2 text-[12px] text-muted">
               <input
                 type="checkbox"
@@ -332,7 +371,7 @@
                 onchange={(e) =>
                   save(
                     { port_mapping: e.currentTarget.checked },
-                    e.currentTarget.checked ? "Asking the router to open the port" : "Port opening turned off",
+                    e.currentTarget.checked ? `Asking the ${status.vpn ? "VPN" : "router"} to open the port` : "Port opening turned off",
                   )}
               />
               Open automatically
@@ -378,6 +417,8 @@
   {#if !settings}
     <p class="mt-6 text-[13px] text-muted">Loading…</p>
   {:else}
+    <VpnSettings {settings} {saving} {save} />
+
     <section class="card mt-4 p-4">
       <h2 class="font-medium">Transfers</h2>
       <p class="mt-0.5 text-[13px] text-muted">Changes apply to running transfers too.</p>

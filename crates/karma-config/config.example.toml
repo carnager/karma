@@ -25,6 +25,16 @@ password = "your-password"
 # set up by hand are left alone. Turn it off to do it yourself.
 # port_mapping = true
 
+# Use Soulseek only over this network interface, usually a VPN's (Linux). If
+# the VPN is down, so is Soulseek. The web UI is not affected.
+# `karmad vpn FILE` sets this up from a WireGuard config.
+# interface = "karma0"
+
+# The gateway of a VPN that forwards ports over NAT-PMP, 10.2.0.1 for Proton
+# VPN. Karma asks it for a port, and leaves your router alone. If your VPN
+# gives you a fixed port instead, leave this out and set listen_port to it.
+# nat_pmp_gateway = "10.2.0.1"
+
 # Total speed of downloads and uploads in KB/s; 0 for no limit.
 # download_limit = 0
 # upload_limit = 0

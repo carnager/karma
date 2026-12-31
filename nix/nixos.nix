@@ -52,7 +52,9 @@ in
       default = false;
       description = ''
         Whether to open the port peers connect to (`network.listen_port`,
-        2234 unless set). The web UI's port stays closed.
+        2234 unless set). The web UI's port stays closed. With
+        `network.nat_pmp_gateway` the VPN picks another port: open the
+        VPN's interface in `networking.firewall.interfaces` for that.
       '';
     };
   }

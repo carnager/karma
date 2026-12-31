@@ -27,6 +27,7 @@ pub fn load(path: Option<PathBuf>) -> Result<Loaded, String> {
         username: config.soulseek.username.clone(),
         password: config.soulseek.password().map_err(|e| e.to_string())?,
         listen_port: config.network.listen_port,
+        interface: config.network.interface.clone(),
         login_timeout: Duration::from_secs(15),
         max_pending_peers: karma_core::session::DEFAULT_MAX_PENDING_PEERS,
         allow_private_peers: false,

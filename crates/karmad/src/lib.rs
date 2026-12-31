@@ -7,10 +7,12 @@
 pub mod api;
 mod convert;
 pub mod daemon;
+mod network_manager;
 pub mod open_files;
 mod settings;
 pub mod token;
 pub mod ui;
+pub mod wireguard;
 
 use std::sync::Arc;
 

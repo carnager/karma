@@ -21,6 +21,13 @@ use tracing::debug;
 /// itself if we can't remove it.
 pub(crate) const LEASE: Duration = Duration::from_secs(3600);
 
+/// The same for VPNs. Proton's example asks for this long, and it's what one
+/// gets.
+const VPN_LEASE: Duration = Duration::from_secs(60);
+
+/// How long to wait before asking again for a forward we don't have.
+const RETRY: Duration = Duration::from_secs(300);
+
 /// External ports tried if the wanted one is taken.
 const PORTS_TO_TRY: u16 = 10;
 
@@ -56,6 +63,12 @@ pub struct Mapper {
     pub ssdp: Vec<SocketAddr>,
     /// How long UPnP routers get to answer.
     pub wait: Duration,
+    /// Network interface the gateway is asked over; `None` leaves it to the
+    /// system. Not for UPnP.
+    pub interface: Option<String>,
+    /// Whether the gateway is a VPN's, which forwards a port of its choice,
+    /// and not for long.
+    pub vpn: bool,
 }
 
 impl Mapper {
@@ -70,6 +83,20 @@ impl Mapper {
             gateway: gateway.map(|ip| SocketAddr::from((ip, natpmp::PORT))),
             ssdp,
             wait: Duration::from_secs(3),
+            interface: None,
+            vpn: false,
+        }
+    }
+
+    /// Only a VPN's gateway, over the VPN's interface if given. The router at
+    /// home is left alone: a port open there leads around the VPN.
+    #[must_use]
+    pub fn vpn(gateway: Option<Ipv4Addr>, interface: Option<String>) -> Self {
+        Self {
+            gateway: gateway.map(|ip| SocketAddr::from((ip, natpmp::PORT))),
+            interface,
+            vpn: true,
+            ..Self::nowhere()
         }
     }
 
@@ -80,19 +107,30 @@ impl Mapper {
             gateway: None,
             ssdp: Vec::new(),
             wait: Duration::ZERO,
+            interface: None,
+            vpn: false,
         }
     }
 
     /// Has the router forward `port` to this machine.
     pub async fn map(&self, port: u16) -> Result<Mapping, MapError> {
         let mut error = MapError::NoRouter;
-        if let Some(gateway) = self.gateway {
-            match natpmp::map(gateway, port, port, LEASE).await {
+        if let Some(addr) = self.gateway {
+            let gateway = natpmp::Gateway {
+                addr,
+                interface: self.interface.clone(),
+            };
+            let (external, lease) = if self.vpn {
+                (0, VPN_LEASE)
+            } else {
+                (port, LEASE)
+            };
+            match natpmp::map(&gateway, port, external, lease).await {
                 Ok(mapped) => {
                     return Ok(Mapping {
                         port,
                         external_port: mapped.external_port,
-                        external_ip: natpmp::external_ip(gateway).await.ok(),
+                        external_ip: natpmp::external_ip(&gateway).await.ok(),
                         lease: Some(mapped.lease),
                         forward: Forward::NatPmp { gateway },
                     });
@@ -163,7 +201,7 @@ pub struct Mapping {
 #[derive(Debug, Clone)]
 enum Forward {
     NatPmp {
-        gateway: SocketAddr,
+        gateway: natpmp::Gateway,
     },
     Upnp {
         router: Box<upnp::Router>,
@@ -203,11 +241,37 @@ impl Mapping {
             .clamp(Duration::from_secs(30), LEASE)
     }
 
+    /// When to try again if renewing failed: a few times before it expires,
+    /// if it expires soon.
+    #[must_use]
+    pub fn retry_after(&self) -> Duration {
+        self.lease
+            .map_or(RETRY, |lease| lease / 12)
+            .clamp(Duration::from_secs(5), RETRY)
+    }
+
+    /// Whether `new` took the place of this forward, so that there's nothing
+    /// left to take back. NAT-PMP knows forwards by our port: removing the old
+    /// one would remove the new one.
+    #[must_use]
+    pub fn replaced_by(&self, new: &Self) -> bool {
+        self.external_port == new.external_port
+            || match (&self.forward, &new.forward) {
+                (
+                    Forward::NatPmp { gateway: old },
+                    Forward::NatPmp {
+                        gateway: new_gateway,
+                    },
+                ) => self.port == new.port && old.addr == new_gateway.addr,
+                _ => false,
+            }
+    }
+
     /// Takes the forward back, unless it isn't ours.
     pub async fn remove(&self) {
         let result = match &self.forward {
             Forward::Existing => Ok(()),
-            Forward::NatPmp { gateway } => natpmp::map(*gateway, self.port, 0, Duration::ZERO)
+            Forward::NatPmp { gateway } => natpmp::map(gateway, self.port, 0, Duration::ZERO)
                 .await
                 .map(drop),
             Forward::Upnp { router } => router.remove(self.external_port).await,
@@ -223,5 +287,80 @@ pub(crate) fn v4(addr: SocketAddr) -> Option<Ipv4Addr> {
     match addr.ip() {
         IpAddr::V4(ip) => Some(ip),
         IpAddr::V6(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::UdpSocket;
+
+    use super::*;
+
+    /// A VPN's gateway: forwards port 4000, then 4001 and so on, for as long
+    /// as asked. Reports what it was asked for.
+    async fn vpn() -> (Mapper, tokio::sync::mpsc::UnboundedReceiver<(u16, u32)>) {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let gateway = Some(socket.local_addr().unwrap());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut buf = [0; 64];
+            let mut external = 4000_u16;
+            loop {
+                let (_, from) = socket.recv_from(&mut buf).await.unwrap();
+                let mut answer = vec![0, 128 + buf[1], 0, 0, 0, 0, 0, 1];
+                if buf[1] == 0 {
+                    answer.extend_from_slice(&[91, 89, 1, 2]);
+                } else {
+                    let lease = u32::from_be_bytes(buf[8..12].try_into().unwrap());
+                    let _ = tx.send((u16::from_be_bytes([buf[6], buf[7]]), lease));
+                    answer.extend_from_slice(&buf[4..6]);
+                    answer.extend_from_slice(&external.to_be_bytes());
+                    answer.extend_from_slice(&buf[8..12]);
+                    external += 1;
+                }
+                socket.send_to(&answer, from).await.unwrap();
+            }
+        });
+        let mapper = Mapper {
+            gateway,
+            ..Mapper::vpn(None, None)
+        };
+        (mapper, rx)
+    }
+
+    #[tokio::test]
+    async fn vpns_pick_a_port_for_a_short_time() {
+        let (mapper, mut asked) = vpn().await;
+        let first = mapper.map(2234).await.unwrap();
+        assert_eq!(asked.recv().await, Some((0, 60)));
+        assert_eq!(first.external_port, 4000);
+        assert_eq!(first.renew_after(), Duration::from_secs(30));
+        assert_eq!(first.retry_after(), Duration::from_secs(5));
+
+        // Another port for the same one of ours: taking the old forward back
+        // would hit the new one.
+        let second = mapper.map(2234).await.unwrap();
+        assert_eq!(second.external_port, 4001);
+        assert!(first.replaced_by(&second));
+        let other = mapper.map(2235).await.unwrap();
+        assert!(!second.replaced_by(&other));
+    }
+
+    #[test]
+    fn vpns_leave_the_router_alone() {
+        let mapper = Mapper::vpn(Some(Ipv4Addr::new(10, 2, 0, 1)), None);
+        assert_eq!(mapper.gateway, Some(([10, 2, 0, 1], 5351).into()));
+        assert_eq!(mapper.ssdp, []);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn asks_over_the_interface() {
+        let (mut mapper, _asked) = vpn().await;
+        mapper.interface = Some("lo".into());
+        assert!(mapper.map(2234).await.is_ok());
+        mapper.interface = Some("karma-none".into());
+        let error = mapper.map(2234).await.unwrap_err().to_string();
+        assert!(error.contains("karma-none"), "{error}");
     }
 }

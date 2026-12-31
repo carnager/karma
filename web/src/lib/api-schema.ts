@@ -239,6 +239,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/network-interfaces": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Network interfaces of the daemon's machine, to pick a VPN's. */
+        get: operations["network_interfaces"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/profile/picture": {
         parameters: {
             query?: never;
@@ -589,6 +606,61 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/vpn": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Have Karma use a VPN, and only it, from the provider's `WireGuard` config.
+         *     `NetworkManager` starts it where it lets us. Elsewhere the answer says how to,
+         *     which needs root, and Karma stays offline until then.
+         */
+        post: operations["set_up_vpn"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/vpn/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Remove a VPN Karma made. It must not be in use. */
+        delete: operations["remove_vpn"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/vpn/{name}/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Start a VPN Karma made. */
+        post: operations["start_vpn"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/wishes": {
         parameters: {
             query?: never;
@@ -893,6 +965,12 @@ export interface components {
             /** @description Who the conversation is with. */
             username: string;
         };
+        /** @description The daemon's machine's network interfaces. */
+        NetworkInterfaces: {
+            interfaces: string[];
+            /** @description Those of the VPNs Karma made, up or not. It can start and remove them. */
+            vpns: string[];
+        };
         /** @description Queue files from one user. */
         NewDownloads: {
             /** @description Remote paths exactly as the user listed them. */
@@ -916,6 +994,13 @@ export interface components {
         /** @description Start a search. */
         NewSearch: {
             query: string;
+        };
+        /** @description A VPN for Karma to use. */
+        NewVpn: {
+            /** @description The provider's `WireGuard` config, the text of the file. */
+            config: string;
+            /** @description What to call its network interface; up to 15 letters and digits. */
+            name?: string | null;
         };
         NewWish: {
             lossless?: boolean;
@@ -1070,6 +1155,11 @@ export interface components {
             /** @description Whether we have a picture (`/profile/picture`). */
             has_picture: boolean;
             /**
+             * @description Network interface Soulseek is used over, like a VPN's: this one or
+             *     none. Changing it connects anew.
+             */
+            interface?: string | null;
+            /**
              * Format: int32
              * @description Port peers connect to. Changing it connects anew.
              */
@@ -1079,6 +1169,8 @@ export interface components {
              * @description Downloads requested at once.
              */
             max_active_downloads: number;
+            /** @description Gateway of a VPN that's asked for a port over NAT-PMP. */
+            nat_pmp_gateway?: string | null;
             /** @description Whether to have the router forward our port. */
             port_mapping: boolean;
             /** @description Absolute paths of shared folders. */
@@ -1107,10 +1199,14 @@ export interface components {
             download_directory?: string | null;
             /** Format: int32 */
             download_limit?: number | null;
+            /** @description Empty for none. */
+            interface?: string | null;
             /** Format: int32 */
             listen_port?: number | null;
             /** Format: int32 */
             max_active_downloads?: number | null;
+            /** @description Empty for none. */
+            nat_pmp_gateway?: string | null;
             port_mapping?: boolean | null;
             share_directories?: string[] | null;
             switch_sources?: boolean | null;
@@ -1172,12 +1268,14 @@ export interface components {
              *     a few minutes after connecting.
              */
             findable: boolean;
+            /** @description Network interface Soulseek is used over, like a VPN's, if one is set. */
+            interface?: string | null;
             /**
              * Format: int32
              * @description Port peers connect to, while connected.
              */
             listen_port?: number | null;
-            /** @description Whether the router lets peers through to us. */
+            /** @description Whether the router, or the VPN, lets peers through to us. */
             port_mapping: components["schemas"]["PortMapping"];
             /** @description The Soulseek server, `host:port`. */
             server: string;
@@ -1187,6 +1285,11 @@ export interface components {
             username: string;
             /** @description Version of karmad. */
             version: string;
+            /**
+             * @description Whether peers come in over a VPN: it's the one to open the port then,
+             *     not the router.
+             */
+            vpn: boolean;
         };
         /** @description Get downloads from someone else. */
         SwitchDownloads: {
@@ -1308,6 +1411,17 @@ export interface components {
             buddy?: boolean | null;
             note?: string | null;
             preferred?: boolean | null;
+        };
+        /** @description A VPN Karma is set up for. */
+        VpnSetup: {
+            /**
+             * @description Shell commands to run on the daemon's machine, as starting it needs
+             *     root. None if it's up already.
+             */
+            commands: string[];
+            interface: string;
+            /** @description What to know about it, for people. */
+            notes: string[];
         };
         /** @description A search repeated in the background. */
         Wish: {
@@ -1778,6 +1892,25 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Event"];
+                };
+            };
+        };
+    };
+    network_interfaces: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NetworkInterfaces"];
                 };
             };
         };
@@ -2554,6 +2687,99 @@ export interface operations {
             };
             /** @description no answer in time */
             504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    set_up_vpn: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewVpn"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VpnSetup"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    remove_vpn: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    start_vpn: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };

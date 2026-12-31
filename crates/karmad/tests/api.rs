@@ -36,9 +36,11 @@ fn config(server: SocketAddr, download_dir: &std::path::Path) -> DaemonConfig {
             login_timeout: TIMEOUT,
             max_pending_peers: karma_core::session::DEFAULT_MAX_PENDING_PEERS,
             allow_private_peers: true,
+            interface: None,
         },
         client: ClientConfig::default(),
         port_mapping: false,
+        network_manager: false,
         mapper: Mapper::nowhere(),
         switch_sources: true,
         patience: karmad::Patience::default(),
@@ -48,6 +50,8 @@ fn config(server: SocketAddr, download_dir: &std::path::Path) -> DaemonConfig {
             download_limit: 0,
             upload_limit: 0,
             listen_port: 0,
+            interface: None,
+            nat_pmp_gateway: None,
             description: String::new(),
         },
         picture_path: None,
@@ -1771,4 +1775,65 @@ async fn new_files_are_shared_by_themselves() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     std::fs::write(more.join("e.mp3"), "e").unwrap();
     files(2).await;
+}
+
+#[tokio::test]
+async fn sets_up_a_vpn() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let original = "# mine\n[soulseek]\nusername = \"tester\"\npassword = \"pw\"\n";
+    std::fs::write(&config_path, original).unwrap();
+    let daemon = Daemon::new(
+        DaemonConfig {
+            config_path: Some(config_path.clone()),
+            ..config("127.0.0.1:1".parse().unwrap(), dir.path())
+        },
+        Store::open_in_memory().unwrap(),
+    );
+    let router = api::router(daemon, TOKEN);
+    let network = || karma_config::Config::load(&config_path).unwrap().network;
+
+    let (status, _) = authed(
+        &router,
+        "POST",
+        "/api/v1/vpn",
+        Some(json!({"config": "hi"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+
+    let wireguard = "[Interface]\n# NAT-PMP (Port Forwarding) = on\nPrivateKey = cHJpdmF0ZXByaXZhdGVwcml2YXRlcHJpdmF0ZXByaTE=\nAddress = 10.2.0.2/32\n\
+                     DNS = 10.2.0.1\n[Peer]\nPublicKey = cHVibGljcHVibGljcHVibGljcHVibGljcHVibGljcHU=\nAllowedIPs = 0.0.0.0/0\n";
+    let new = json!({"config": wireguard, "name": "karma-test"});
+    let (status, setup) = authed(&router, "POST", "/api/v1/vpn", Some(new)).await;
+    assert_eq!(status, StatusCode::OK, "{setup}");
+    assert_eq!(setup["interface"], "karma-test");
+    assert_eq!(setup["notes"], json!([]));
+    assert_eq!(setup["commands"].as_array().unwrap().len(), 3);
+    let file = std::fs::read_to_string(dir.path().join("karma-test.conf")).unwrap();
+    assert!(
+        file.contains("Table = off") && !file.contains("DNS"),
+        "{file}"
+    );
+    assert_eq!(network().interface.as_deref(), Some("karma-test"));
+    let (_, settings) = authed(&router, "GET", "/api/v1/settings", None).await;
+    assert_eq!(settings["interface"], "karma-test");
+    assert_eq!(settings["nat_pmp_gateway"], "10.2.0.1");
+    let (_, status) = authed(&router, "GET", "/api/v1/status", None).await;
+    assert_eq!(status["vpn"], true);
+
+    // And without it again.
+    let none = json!({"interface": "", "nat_pmp_gateway": ""});
+    let (_, settings) = authed(&router, "PUT", "/api/v1/settings", Some(none)).await;
+    assert_eq!(settings["interface"], Value::Null);
+    assert!(!network().uses_vpn());
+    let (status, found) = authed(&router, "GET", "/api/v1/network-interfaces", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !found["interfaces"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("lo"))
+    );
 }

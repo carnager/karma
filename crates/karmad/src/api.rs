@@ -11,11 +11,11 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use karma_api::{
     ApiError, Connection, Conversation, DirListing, Download, DownloadState, Event, File, Folder,
-    Message as PrivateMessage, NewDownloads, NewMessage, NewSearch, NewWish, PortFailure,
-    PortMapping, PortMethod, Presence, Removed, Room, RoomDetails, RoomInfo, RoomMessage,
-    ScheduledWish, Search, SearchResult, SearchResults, Settings, SettingsUpdate, ShareStatus,
-    Shares, Source, Status, SwitchDownloads, Timer, Timers, Upload, UploadState, User, UserInfo,
-    UserUpdate, Wish, WishResult, WishResults, WishUpdate,
+    Message as PrivateMessage, NetworkInterfaces, NewDownloads, NewMessage, NewSearch, NewVpn,
+    NewWish, PortFailure, PortMapping, PortMethod, Presence, Removed, Room, RoomDetails, RoomInfo,
+    RoomMessage, ScheduledWish, Search, SearchResult, SearchResults, Settings, SettingsUpdate,
+    ShareStatus, Shares, Source, Status, SwitchDownloads, Timer, Timers, Upload, UploadState, User,
+    UserInfo, UserUpdate, VpnSetup, Wish, WishResult, WishResults, WishUpdate,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -76,6 +76,10 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
         .route("/users/{username}/shares", get(user_shares))
         .route("/settings", get(get_settings).put(update_settings))
         .route("/directories", get(list_directories))
+        .route("/network-interfaces", get(network_interfaces))
+        .route("/vpn", post(set_up_vpn))
+        .route("/vpn/{name}", axum::routing::delete(remove_vpn))
+        .route("/vpn/{name}/start", post(start_vpn))
         .route("/shares", get(share_status))
         .route("/shares/rescan", post(rescan_shares))
         .route("/conversations", get(list_conversations))
@@ -135,6 +139,10 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
         get_settings,
         update_settings,
         list_directories,
+        network_interfaces,
+        set_up_vpn,
+        start_vpn,
+        remove_vpn,
         share_status,
         rescan_shares,
         list_conversations,
@@ -184,6 +192,9 @@ pub fn router(daemon: Arc<Daemon>, token: &str) -> Router {
         Settings,
         SettingsUpdate,
         DirListing,
+        NetworkInterfaces,
+        NewVpn,
+        VpnSetup,
         ShareStatus,
         PortMapping,
         PortMethod,
@@ -997,6 +1008,62 @@ async fn list_directories(
         .daemon
         .list_directories(query.path.as_deref())
         .map(Json)
+}
+
+/// Network interfaces of the daemon's machine, to pick a VPN's.
+#[utoipa::path(
+    get,
+    path = "/api/v1/network-interfaces",
+    responses((status = 200, body = NetworkInterfaces))
+)]
+async fn network_interfaces(State(state): State<AppState>) -> Json<NetworkInterfaces> {
+    Json(state.daemon.network_interfaces().await)
+}
+
+/// Start a VPN Karma made.
+#[utoipa::path(
+    post,
+    path = "/api/v1/vpn/{name}/start",
+    params(("name" = String, Path)),
+    responses((status = 204), (status = 400, body = ApiError))
+)]
+async fn start_vpn(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, DaemonError> {
+    state.daemon.start_vpn(&name).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Remove a VPN Karma made. It must not be in use.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/vpn/{name}",
+    params(("name" = String, Path)),
+    responses((status = 204), (status = 400, body = ApiError), (status = 409, body = ApiError))
+)]
+async fn remove_vpn(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, DaemonError> {
+    state.daemon.remove_vpn(&name).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Have Karma use a VPN, and only it, from the provider's `WireGuard` config.
+/// `NetworkManager` starts it where it lets us. Elsewhere the answer says how to,
+/// which needs root, and Karma stays offline until then.
+#[utoipa::path(
+    post,
+    path = "/api/v1/vpn",
+    request_body = NewVpn,
+    responses((status = 200, body = VpnSetup), (status = 400, body = ApiError))
+)]
+async fn set_up_vpn(
+    State(state): State<AppState>,
+    Json(new): Json<NewVpn>,
+) -> Result<Json<VpnSetup>, DaemonError> {
+    state.daemon.set_up_vpn(&new).await.map(Json)
 }
 
 /// WebSocket of `Event`s as JSON text messages, starting with the current

@@ -32,6 +32,7 @@ use thiserror::Error;
 use tokio::sync::{Notify, broadcast, mpsc, watch as channel};
 use tracing::{info, warn};
 
+use crate::wireguard::{self, NetworkManager};
 use crate::{convert, settings};
 pub use options::{Options, image_type};
 pub use sources::Patience;
@@ -49,6 +50,9 @@ use wishes::Wishes;
 const FIRST_RETRY_DELAY: Duration = Duration::from_secs(5);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
 
+/// The same if we can't even listen, like while a VPN isn't up.
+const MAX_LISTEN_RETRY_DELAY: Duration = Duration::from_secs(10);
+
 /// Events buffered per WebSocket before it counts as lagging.
 const EVENT_BUFFER: usize = 4096;
 
@@ -65,6 +69,8 @@ pub struct DaemonConfig {
     /// Whether to have the router forward our port, and how to reach it.
     pub port_mapping: bool,
     pub mapper: Mapper,
+    /// Whether `NetworkManager` may make a VPN for us.
+    pub network_manager: bool,
     /// Whether to get files from someone else if their source keeps us
     /// waiting, and how long that may take.
     pub switch_sources: bool,
@@ -212,6 +218,10 @@ fn edited(options: &Options) -> karma_config::edit::Options {
     }
 }
 
+fn no_manager() -> DaemonError {
+    DaemonError::BadRequest("NetworkManager isn't there, or doesn't let us".into())
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -283,6 +293,8 @@ impl Daemon {
             connection,
             listen_port,
             findable: self.findable.load(Ordering::Relaxed),
+            interface: self.runtime.options().interface,
+            vpn: self.mapper().vpn,
             port_mapping: self.ports.state(),
             uptime_secs: self.started.elapsed().as_secs(),
         }
@@ -296,6 +308,22 @@ impl Daemon {
     /// Stop the session and suppress retries until explicitly connected.
     pub fn disconnect(&self) {
         self.online.send_replace(false);
+    }
+
+    /// Connects anew with changed options, but doesn't go online if that's
+    /// not wanted.
+    fn reconnect(&self) {
+        let (connection, _) = lock(&self.connection).clone();
+        match connection {
+            // Also stops an attempt that's still running: it must not end up
+            // going around a VPN chosen since.
+            api::Connection::Connecting | api::Connection::Connected => self.restart.notify_one(),
+            api::Connection::Disconnected {
+                retry_in_secs: Some(_),
+                ..
+            } => self.connect_now(),
+            _ => {}
+        }
     }
 
     fn client(&self) -> Result<Client, DaemonError> {
@@ -514,6 +542,8 @@ impl Daemon {
             download_limit: options.download_limit,
             upload_limit: options.upload_limit,
             listen_port: options.listen_port,
+            interface: options.interface,
+            nat_pmp_gateway: options.nat_pmp_gateway.map(|ip| ip.to_string()),
             description: options.description,
             has_picture: self.runtime.has_picture(),
         }
@@ -560,6 +590,16 @@ impl Daemon {
             if options != before {
                 karma_config::edit::set_options(config, &edited(&before), &edited(&options))
                     .map_err(saved)?;
+                if (&before.interface, before.nat_pmp_gateway)
+                    != (&options.interface, options.nat_pmp_gateway)
+                {
+                    karma_config::edit::set_vpn(
+                        config,
+                        options.interface.as_deref(),
+                        options.nat_pmp_gateway,
+                    )
+                    .map_err(saved)?;
+                }
             }
         }
         {
@@ -585,6 +625,86 @@ impl Daemon {
         let settings = self.settings();
         self.publish(api::Event::Settings(settings.clone()));
         Ok(settings)
+    }
+
+    async fn network_manager(&self) -> Option<NetworkManager> {
+        if self.config.network_manager {
+            NetworkManager::connect().await
+        } else {
+            None
+        }
+    }
+
+    /// Makes a VPN from a `WireGuard` config, as far as we can, and has Karma
+    /// use it, and only it.
+    pub async fn set_up_vpn(&self, new: &api::NewVpn) -> Result<api::VpnSetup, DaemonError> {
+        let Some(config) = &self.config.config_path else {
+            return Err(DaemonError::BadRequest(
+                "there's no config file to put it next to".into(),
+            ));
+        };
+        let name = new.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+        let configured = self.runtime.options().interface;
+        let vpn = wireguard::install(
+            &new.config,
+            name,
+            configured.as_deref(),
+            config,
+            self.network_manager().await,
+        )
+        .await
+        .map_err(DaemonError::BadRequest)?;
+        let update = api::SettingsUpdate {
+            interface: Some(vpn.interface.clone()),
+            // A gateway set for another VPN may be this one's too.
+            nat_pmp_gateway: vpn.gateway.map(|ip| ip.to_string()),
+            ..api::SettingsUpdate::default()
+        };
+        if let Err(error) = self.update_settings(&update) {
+            vpn.undo().await;
+            return Err(error);
+        }
+        if configured.as_deref() == Some(&vpn.interface) {
+            // The interface isn't the one we had, just called the same.
+            self.reconnect();
+        }
+        Ok(api::VpnSetup {
+            interface: vpn.interface,
+            notes: vpn.notes,
+            commands: vpn.commands,
+        })
+    }
+
+    pub async fn network_interfaces(&self) -> api::NetworkInterfaces {
+        api::NetworkInterfaces {
+            interfaces: wireguard::interfaces(),
+            vpns: match self.network_manager().await {
+                Some(manager) => manager.vpns().await,
+                None => Vec::new(),
+            },
+        }
+    }
+
+    /// Starts a VPN we made.
+    pub async fn start_vpn(&self, name: &str) -> Result<(), DaemonError> {
+        let manager = self.network_manager().await.ok_or_else(no_manager)?;
+        manager.start(name).await.map_err(DaemonError::BadRequest)?;
+        if self.runtime.options().interface.as_deref() == Some(name) {
+            self.reconnect();
+        }
+        Ok(())
+    }
+
+    /// Removes a VPN we made, unless it's in use: we'd stay offline, or worse,
+    /// go around it.
+    pub async fn remove_vpn(&self, name: &str) -> Result<(), DaemonError> {
+        if self.runtime.options().interface.as_deref() == Some(name) {
+            return Err(DaemonError::Conflict(format!(
+                "Karma uses {name}; choose another network interface first"
+            )));
+        }
+        let manager = self.network_manager().await.ok_or_else(no_manager)?;
+        manager.remove(name).await.map_err(DaemonError::BadRequest)
     }
 
     pub fn list_directories(&self, path: Option<&str>) -> Result<api::DirListing, DaemonError> {
@@ -857,6 +977,16 @@ impl Daemon {
 
     // --- the connection ---
 
+    /// How to connect, as the options are now.
+    fn session_config(&self) -> karma_core::SessionConfig {
+        let options = self.runtime.options();
+        karma_core::SessionConfig {
+            listen_port: options.listen_port,
+            interface: options.interface,
+            ..self.config.session.clone()
+        }
+    }
+
     async fn run(self: Arc<Self>) {
         let mut delay = FIRST_RETRY_DELAY;
         let mut online = self.online.subscribe();
@@ -877,11 +1007,10 @@ impl Daemon {
                 delay = FIRST_RETRY_DELAY;
             }
             self.set_connection(api::Connection::Connecting, None);
-            let mut session = self.config.session.clone();
-            session.listen_port = self.runtime.options().listen_port;
             let started = tokio::select! {
                 _ = online.wait_for(|wanted| !*wanted) => continue,
-                result = Client::start(session, self.config.client) => result,
+                () = self.restart.notified() => continue,
+                result = Client::start(self.session_config(), self.config.client) => result,
             };
             let retry = match started {
                 Ok((client, info, events)) => {
@@ -936,6 +1065,11 @@ impl Daemon {
                 }
                 Err(error) => {
                     warn!(%error, "could not connect");
+                    if matches!(error, SessionError::Listen(_)) {
+                        // Costs nobody anything: soon after the VPN is up,
+                        // we are.
+                        delay = delay.min(MAX_LISTEN_RETRY_DELAY);
+                    }
                     self.disconnected(error.to_string(), Some(delay));
                     true
                 }

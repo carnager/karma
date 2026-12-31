@@ -71,12 +71,14 @@ async fn run() -> Result<(), String> {
         Some(path) => path,
         None => Config::default_path().map_err(|e| e.to_string())?,
     };
-    let config = Config::load(&path).map_err(|e| e.to_string())?.soulseek;
+    let config = Config::load(&path).map_err(|e| e.to_string())?;
+    let interface = config.network.interface.as_deref();
+    let config = config.soulseek;
     let username = &config.username;
     let password = config.password().map_err(|e| e.to_string())?;
 
     println!("connecting to {}", config.server);
-    let mut conn = ServerConnection::connect(&config.server)
+    let mut conn = ServerConnection::connect_over(&config.server, interface)
         .await
         .map_err(|e| e.to_string())?;
     let info = conn
