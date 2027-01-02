@@ -145,6 +145,7 @@ async fn finished_download_can_be_started_again() {
         path: "a.flac".into(),
         directory: std::env::temp_dir(),
         save_as: None,
+        allow_size_change: false,
         size: None,
     };
     client.download_with_id(7, request.clone()).unwrap();

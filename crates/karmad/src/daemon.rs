@@ -427,6 +427,7 @@ impl Daemon {
                 .join(local_folder(&path, new.root.as_deref()));
             let mut request = DownloadRequest::new(new.username.clone(), path, directory);
             request.size = size;
+            request.allow_size_change = true;
             let get = |id| -> Result<_, DaemonError> {
                 lock(&self.store)
                     .download(id)?

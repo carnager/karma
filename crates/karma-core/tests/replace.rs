@@ -93,6 +93,7 @@ async fn wait_for(
 fn bobs(dir: &Path, size: u64) -> DownloadRequest {
     DownloadRequest {
         save_as: Some("01 Song.flac".into()),
+        allow_size_change: false,
         size: Some(size),
         ..DownloadRequest::new("bob", BOBS, dir)
     }

@@ -130,7 +130,9 @@ pub struct DownloadRequest {
     pub directory: PathBuf,
     /// Name to save it under instead.
     pub save_as: Option<String>,
-    /// Only this many bytes will do; anything else isn't the same file.
+    /// Only the original source may correct a stale listing.
+    pub allow_size_change: bool,
+    /// Listed or previously accepted byte count.
     pub size: Option<u64>,
 }
 
@@ -146,6 +148,7 @@ impl DownloadRequest {
             path: path.into(),
             directory: directory.into(),
             save_as: None,
+            allow_size_change: false,
             size: None,
         }
     }
@@ -1340,26 +1343,47 @@ impl Actor {
         let mut accept = self.find_download(username, path, |s| {
             s.is_active() && !matches!(s, DownloadState::Transferring { .. })
         });
-        let wanted = accept
-            .and_then(|id| self.downloads.get(&id))
-            .and_then(|d| d.request.size);
-        if let (Some(id), Some(wanted)) = (accept, wanted)
-            && size != Some(wanted)
-        {
-            accept = None;
-            let reason = match size {
-                Some(_) => "File size differs from the listing. Try another source.",
-                None => "Source omitted the file size. Try another source.",
+        if let Some(id) = accept {
+            let request = &mut self
+                .downloads
+                .get_mut(&id)
+                .expect("matched download")
+                .request;
+            let failure = match size {
+                None => Some("Source omitted the file size. Try another source."),
+                Some(n) if request.size == Some(n) => None,
+                Some(_) if request.size.is_some() && !request.allow_size_change => {
+                    Some("File size differs from the listing. Try another source.")
+                }
+                Some(n) if n > MAX_UNBOUNDED_DOWNLOAD_BYTES => {
+                    Some("offered file size exceeds safety limit")
+                }
+                Some(n) => {
+                    // Discard stale bytes before publishing the new size, even if
+                    // the file connection never arrives and we retry later.
+                    let reset = if request.size.is_some() {
+                        tokio::fs::remove_file(request.part()).await
+                    } else {
+                        Ok(())
+                    };
+                    if reset.is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
+                        Some("Could not remove the outdated partial download.")
+                    } else {
+                        request.size = Some(n);
+                        None
+                    }
+                }
+            };
+            if let Some(reason) = failure {
+                accept = None;
+                self.set_state(
+                    id,
+                    DownloadState::Failed {
+                        reason: reason.into(),
+                    },
+                )
+                .await;
             }
-            .to_owned();
-            self.set_state(id, DownloadState::Failed { reason }).await;
-        } else if let Some(id) = accept
-            && wanted.is_none()
-            && size.is_some_and(|offered| offered > MAX_UNBOUNDED_DOWNLOAD_BYTES)
-        {
-            accept = None;
-            let reason = "offered file size exceeds safety limit".to_owned();
-            self.set_state(id, DownloadState::Failed { reason }).await;
         }
         let reply = PeerMessage::TransferResponse {
             token,

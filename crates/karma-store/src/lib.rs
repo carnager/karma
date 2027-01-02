@@ -189,6 +189,20 @@ impl Store {
     /// so is news about a source it doesn't come from anymore, unless it's
     /// that it got here.
     pub fn record(&self, update: &DownloadUpdate) -> Result<(), StoreError> {
+        if let DownloadState::Starting { size } = update.state {
+            let tx = self.conn.unchecked_transaction()?;
+            let id = id_to_row(update.id);
+            if tx.execute(
+                "UPDATE downloads SET expected_size = ?4 WHERE id = ?1 AND username = ?2
+                 AND path = ?3 AND origin_username IS NULL AND expected_size IS NOT ?4",
+                params![id, update.username, update.path, to_i64(size)],
+            )? > 0
+            {
+                // These candidates matched the old byte count.
+                tx.execute("DELETE FROM download_sources WHERE download_id = ?1", [id])?;
+            }
+            tx.commit()?;
+        }
         let row = StateRow::from(&update.state);
         self.conn.execute(
             "UPDATE downloads SET state = ?2, place = ?3, size = ?4, bytes = ?5,
@@ -567,8 +581,7 @@ fn read_download(row: &Row<'_>) -> rusqlite::Result<StoredDownload> {
             path: row.get("path")?,
             directory: PathBuf::from(row.get::<_, String>("directory")?),
             save_as: row.get("save_as")?,
-            // Enforce expected_size for both primary and alternate sources so a
-            // peer cannot substitute a wildly larger file on offer or restart.
+            allow_size_change: origin.is_none(),
             size: expected_size,
         },
         state,
@@ -611,6 +624,7 @@ mod tests {
             path: path.into(),
             directory: PathBuf::from("/dl/Album"),
             save_as: None,
+            allow_size_change: true,
             size: None,
         }
     }
@@ -627,6 +641,19 @@ mod tests {
             path,
             state,
         }
+    }
+
+    #[test]
+    fn corrected_size_survives_retry() {
+        let store = Store::open_in_memory().unwrap();
+        let id = store.add_download(&request("a.flac")).unwrap();
+        store.expect_size(id, 301_800).unwrap();
+        for state in [DownloadState::Starting { size: 300_000 }, DownloadState::Waiting] {
+            store.record(&update(&store, id, state)).unwrap();
+        }
+        let saved = store.download(id).unwrap().unwrap();
+        assert_eq!(saved.request.size, Some(300_000));
+        assert!(saved.request.allow_size_change);
     }
 
     #[test]

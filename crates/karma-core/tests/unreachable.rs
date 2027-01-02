@@ -61,6 +61,7 @@ async fn start(
             path: PATH.into(),
             directory: std::env::temp_dir(),
             save_as: None,
+            allow_size_change: false,
             size: None,
         })
         .unwrap();

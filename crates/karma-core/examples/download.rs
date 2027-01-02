@@ -127,6 +127,7 @@ async fn run() -> Result<(), String> {
                 path: path.clone(),
                 directory,
                 save_as: None,
+                allow_size_change: false,
                 size: None,
             };
             let id = store.add_download(&request).map_err(|e| e.to_string())?;

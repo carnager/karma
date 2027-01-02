@@ -104,7 +104,10 @@ fn alices_part(dir: &Path) -> std::path::PathBuf {
     download::part_path(&dir.join("01 - Song.flac"), "alice", PATH)
 }
 
-async fn full_download(existing_part: Option<&[u8]>) -> (u64, Vec<u8>, tempfile::TempDir) {
+async fn full_download(
+    listed: u64,
+    existing_part: Option<&[u8]>,
+) -> (u64, Vec<u8>, tempfile::TempDir) {
     let data = content(300_000);
     let dir = tempfile::tempdir().unwrap();
     if let Some(part) = existing_part {
@@ -120,7 +123,8 @@ async fn full_download(existing_part: Option<&[u8]>) -> (u64, Vec<u8>, tempfile:
             path: PATH.into(),
             directory: dir.path().to_owned(),
             save_as: None,
-            size: None,
+            allow_size_change: true,
+            size: Some(listed),
         })
         .unwrap();
     assert_eq!(next_state(&mut events).await, DownloadState::Waiting);
@@ -183,14 +187,14 @@ async fn full_download(existing_part: Option<&[u8]>) -> (u64, Vec<u8>, tempfile:
 
 #[tokio::test]
 async fn downloads_a_file() {
-    let (offset, _, _dir) = full_download(None).await;
+    let (offset, _, _dir) = full_download(301800, None).await;
     assert_eq!(offset, 0);
 }
 
 #[tokio::test]
 async fn resumes_a_partial_file() {
     let data = content(300_000);
-    let (offset, written, _dir) = full_download(Some(&data[..123_456])).await;
+    let (offset, written, _dir) = full_download(300000, Some(&data[..123_456])).await;
     assert_eq!(offset, 123_456);
     assert_eq!(written, data);
 }
@@ -207,6 +211,7 @@ async fn denied_download_fails_with_reason() {
             path: PATH.into(),
             directory: dir.path().to_owned(),
             save_as: None,
+            allow_size_change: false,
             size: None,
         })
         .unwrap();
@@ -239,6 +244,7 @@ async fn refuses_requests_for_files_we_do_not_share() {
             path: PATH.into(),
             directory: dir.path().to_owned(),
             save_as: None,
+            allow_size_change: false,
             size: None,
         })
         .unwrap();
@@ -278,4 +284,10 @@ async fn refuses_requests_for_files_we_do_not_share() {
             reason: "File not shared.".into()
         }
     );
+}
+
+#[tokio::test]
+async fn stale_listing_restarts_partial_file() {
+    let (offset, _, _dir) = full_download(301800, Some(b"stale")).await;
+    assert_eq!(offset, 0);
 }
