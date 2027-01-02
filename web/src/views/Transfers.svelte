@@ -221,9 +221,12 @@
       <button class="btn-ghost" disabled={counts.done === 0} onclick={() => karma.clearFinished("completed")}>
         Clear done
       </button>
-      <button class="btn-ghost" disabled={counts.done + counts.failed === 0} onclick={() => karma.clearFinished("finished")}>
-        <Icon name="trash" size={14} />Clear finished
+      <button class="btn-ghost" disabled={!all.some((d) => d.state.state === "failed")} onclick={() => karma.clearFinished("failed")}>
+        <Icon name="trash" size={14} />Clear failed
       </button>
+      {#if all.some((d) => d.state.state === "cancelled")}
+        <button class="btn-ghost" onclick={() => karma.clearFinished("cancelled")}>Clear cancelled</button>
+      {/if}
     </div>
   </div>
 

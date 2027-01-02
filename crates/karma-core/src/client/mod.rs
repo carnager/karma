@@ -1347,7 +1347,11 @@ impl Actor {
             && size != Some(wanted)
         {
             accept = None;
-            let reason = "this source has another file by that name".to_owned();
+            let reason = match size {
+                Some(_) => "File size differs from the listing. Try another source.",
+                None => "Source omitted the file size. Try another source.",
+            }
+            .to_owned();
             self.set_state(id, DownloadState::Failed { reason }).await;
         } else if let Some(id) = accept
             && wanted.is_none()

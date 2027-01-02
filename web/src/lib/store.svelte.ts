@@ -577,7 +577,7 @@ class Karma {
     }
   }
 
-  async clearFinished(state: "finished" | "completed" | "failed" = "finished"): Promise<void> {
+  async clearFinished(state: "completed" | "failed" | "cancelled"): Promise<void> {
     try {
       const removed = await request<Removed>("DELETE", `/downloads?state=${state}`);
       for (const id of removed.ids) this.downloads.delete(id);
